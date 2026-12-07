@@ -63,6 +63,14 @@ spec:
     consolidationPolicy: WhenEmpty
     # prevents Karpenter from deleting a database VM unless it has been completely empty for 5 minutes.
     consolidateAfter: 5m
+    # Without an explicit budgets block: Karpenter defaults to nodes: "10%". While 10% rounds up to 1 node on a
+    # small cluster (2–10 nodes), if your stateless-pool ever scales past 10 nodes during a traffic spike, 10% allows Karpenter to consolidate
+    # or drift-replace 2 or more nodes simultaneously—which can collide with  minAvailable: 1 microservice PDBs set in pdb.yaml,
+    # and stall node drains.
+    # With nodes: "1": Karpenter drains and replaces strictly 1 worker node at a time during consolidation, drift, or expiration,
+    # smoothly aligning with my minAvailable: 1 microservice PDBs (ui, cart, catalog, orders, checkout).
+    budgets:
+      - nodes: "1"
   limits:
     cpu: "8"
     memory: 32Gi
