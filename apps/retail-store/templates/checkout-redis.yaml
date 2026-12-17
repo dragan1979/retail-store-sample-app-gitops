@@ -1,0 +1,147 @@
+apiVersion: redis.redis.opstreelabs.in/v1beta2
+{{- /* 
+Creates the actual Redis master and replicas—equivalent to the StatefulSet and PersistentVolumeClaims in MariaDB manifest.
+*/}}
+kind: RedisReplication
+metadata:
+{{- /*
+# the operator prefixes pods (checkout-redis-0, -1, -2) and services 
+# (checkout-redis-master, checkout-redis-replica, checkout-redis-headless) with this name
+*/}}
+  name: checkout-redis
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: checkout-redis
+    app.kubernetes.io/part-of: checkout
+    app: checkout-redis
+spec:
+    {{/*
+  These nodeSelectors and tolerations are only needed for Karpenter-managed clusters with two node pools: stateful-pool and stateless-pool.
+  And only for StatefulSets that need to be pinned to stateful-pool (like catalog-db) while stateless microservices (like catalog) can land on stateless-pool.
+  A toleration (workload=stateful:NoSchedule) only allows the pod onto stateful-pool; 
+  because stateless-pool has no taint, Karpenter could still schedule the DB pod onto stateless-pool.
+  nodeSelector forces the choice: Matching nodeSelector + tolerations guarantees DB pods only land on
+  stateful-pool (WhenEmpty), while stateless microservices (without the toleration) only land on stateless-pool (WhenEmptyOrUnderutilized).
+  */}}
+  nodeSelector:
+    karpenter.sh/nodepool: stateful-pool
+  tolerations:
+    - key: workload
+      operator: Equal
+      value: stateful
+      effect: NoSchedule
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchLabels:
+                app: checkout-redis
+            topologyKey: kubernetes.io/hostname
+  clusterSize: 3
+  podSecurityContext:
+    runAsUser: 1000
+    fsGroup: 1000
+  kubernetesConfig:
+    image: quay.io/opstree/redis:v8.6.1
+    imagePullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 128Mi
+  {{- if .Values.global.monitoring.enabled }}
+  {{- /*
+   The operator handles the exporter sidecar and metrics port automatically—just like mariadb-operator did for catalog-db
+  */}}
+  redisExporter:
+    enabled: true
+    image: quay.io/opstree/redis-exporter:v1.44.0
+    imagePullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 10m
+        memory: 16Mi
+      limits:
+        cpu: 100m
+        memory: 32Mi
+  {{- end }}
+  
+  storage:
+    volumeClaimTemplate:
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- with $.Values.global.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $.Values.services.checkout.checkout_db_size | default "1Gi" }}
+---
+{{- /*
+# RedisSentinel (The Failover Watchers)
+# Because Redis data nodes do not elect a new master on their own, this second resource replaces the
+# galera.primary.autoFailover: true logic from MariaDB YAML
+Sentinel pods are lightweight stateless watchers (50m / 64Mi) with no PVCs, so let them run on 
+stateless-pool.
+*/}}
+apiVersion: redis.redis.opstreelabs.in/v1beta2
+kind: RedisSentinel
+metadata:
+  name: checkout-redis-sentinel
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: checkout-redis
+    app.kubernetes.io/part-of: checkout
+    app: checkout-redis-sentinel
+spec:
+  clusterSize: 3
+{{- /*
+# Links this Sentinel group to the checkout-redis RedisReplication resource above so Sentinel knows which
+# pods to monitor and update.
+*/}}
+  redisSentinelConfig:
+    redisReplicationName: checkout-redis
+  kubernetesConfig:
+    image: quay.io/opstree/redis-sentinel:v8.2.3
+    imagePullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 100m
+        memory: 128Mi
+---
+{{- /*
+OpsTree's operator exposes the redis-exporter port 9121 on the service named checkout-redis-additional
+checkout-redis-additional                     ClusterIP   10.43.87.54     <none>        6379/TCP 
+OpsTree's operator creates the Service and sidecar automatically, so we don't need to create a Service for the exporter manually. ,
+but we do need to create a ServiceMonitor so Prometheus can scrape metrics from the exporter.
+*/}}
+
+{{- if .Values.global.monitoring.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: checkout-redis
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: checkout-redis
+spec:
+  selector:
+    matchLabels:
+      app: checkout-redis
+  endpoints:
+    - port: redis-exporter
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+{{- end }}

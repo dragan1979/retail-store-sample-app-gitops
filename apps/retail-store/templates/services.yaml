@@ -1,0 +1,25 @@
+{{- range $name, $service := .Values.services }}
+{{- if $n := required "A valid service name is required" $name }}{{- end }}
+{{- end }}
+
+
+{{- range $name, $service := .Values.services }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ $name }}
+  ports:
+    - name: http
+      port: {{ $service.port }}
+      targetPort: {{ $service.port }}
+      protocol: TCP
+---
+{{- end }}

@@ -1,0 +1,57 @@
+# Think of Kubernetes Gateway API as a 3-layer separation of responsibilities (just like StorageClass → PVC for disks):
+# GatewayClass (eg) — "Which controller manages it?" Cluster-scoped (like StorageClass or IngressClass).
+# controllerName: gateway.envoyproxy.io/gatewayclass-controller tells Kubernetes that any Gateway using gatewayClassName:
+# eg is managed by Envoy Gateway (rather than Traefik, Cilium, etc.).
+# Gateway (retail-gateway) — "The actual LoadBalancer & open ports" When Envoy Gateway sees
+# retail-gateway, it spins up the Envoy proxy pods and provisions an Azure LoadBalancer Service with
+# an external IP listening on port 80. allowedRoutes.namespaces.from: All lets HTTPRoutes in prod-retail-store 
+# and dev-retail-store attach to this shared entry point.
+# HTTPRoute (ui-route) — "Your app's routing rule" Lives with your app in prod-retail-store,
+# attaches to retail-gateway, and forwards retail.example.com/ → Service ui:8080.
+
+# Envoy Gateway controller (in envoy-gateway-system)
+#    ▲ watches controllerName: gateway.envoyproxy.io/gatewayclass-controller
+#    │
+# GatewayClass "eg"
+#    ▲ referenced by gatewayClassName: eg
+#    │
+# Gateway "retail-gateway"  ──► Envoy Gateway creates Envoy pod + Azure LoadBalancer (port 80)
+#    ▲ referenced by parentRefs
+#    │
+# HTTPRoute "ui-route" (in prod-retail-store) ──► routes retail.example.com/ → ui:8080
+
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: retail-gateway
+  namespace: envoy-gateway-system
+  # matching ClusterIssuer name
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  gatewayClassName: eg
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: All
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "prod.palacazemun.top" # or "*.<your-domain.com>" for DNS-01 wildcard
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: retail-gateway-tls
+      allowedRoutes:
+        namespaces:
+          from: All

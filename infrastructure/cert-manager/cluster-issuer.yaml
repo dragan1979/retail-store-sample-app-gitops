@@ -1,0 +1,37 @@
+# cert-manager itself is just the controller—it doesn't know which Certificate Authority to ask or 
+# how to prove you own your domain. ClusterIssuer supplies that configuration:
+# Where to request certs: spec.acme.server (Let's Encrypt staging vs. production).
+# Your ACME identity: privateKeySecretRef stores the generated ACME account private key.
+# How to prove domain ownership: solvers tells cert-manager to use Cloudflare DNS-01 with
+# cloudflare-api-token-secret.
+# Why ClusterIssuer instead of Issuer?
+# An Issuer is namespaced—it can only issue certificates inside its own namespace. Because Gateway
+# (retail-gateway) lives in envoy-gateway-system, while Cloudflare token secret lives in cert-manager,
+# a cluster-scoped ClusterIssuer lets Gateway (and any future namespaces) reference it cleanly.
+
+
+# With the DNS-01 challenge:
+# Let's Encrypt gives cert-manager a one-time random token.
+# cert-manager reads your scoped Cloudflare API token from cloudflare-api-token-secret
+# (in the cert-manager namespace) and calls Cloudflare's DNS API to create a temporary TXT record: _acme-challenge.<your-domain>.
+# Let's Encrypt queries public DNS for that TXT record to confirm ownership and signs your TLS certificate.
+# cert-manager uses the same token to delete the temporary TXT record—and repeats this automatically before the cert expires every ~60 days.
+
+
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-prod
+spec:
+  acme:
+    email: drvucanovic@gmail.com
+    # ACME API endpoint URL of the Certificate Authority (Let's Encrypt) that cert-manager calls to register your account, request certificates, and renew them.
+    server: https://acme-v02.api.letsencrypt.org/directory
+    privateKeySecretRef:
+      name: letsencrypt-prod-account-key
+    solvers:
+      - dns01:
+          cloudflare:
+            apiTokenSecretRef:
+              name: cloudflare-api-token-secret
+              key: api-token

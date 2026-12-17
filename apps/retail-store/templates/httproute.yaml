@@ -1,0 +1,33 @@
+{{/*
+# .Values env flows through three steps:
+# Defined in: environments/prod/config.yaml (env: prod).
+# Read by Argo CD's Git File Generator: retail-store-app.yaml scans
+# environments/<env>/config.yaml and turns every YAML key (env, namespace, domain) into ApplicationSet template variables ({{env}}, {{namespace}}, {{domain}}).
+# retail-store-app.yaml passes it via helm.parameters:
+# - name: env
+#  value: "{{env}}"
+#  That is equivalent to helm template ... --set env=prod, which populates .Values.env inside httproute.yaml (and overrides apps/retail-store/values.yaml, just like domain does).
+*/}}
+
+
+{{- if .Values.domain }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ui-route
+  namespace: {{ .Release.Namespace }}
+spec:
+  parentRefs:
+    - name: retail-gateway
+      namespace: envoy-gateway-system   # namespace of your Gateway
+  hostnames:
+    - {{ printf "%s.%s" .Values.env .Values.domain | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: ui
+          port: {{ .Values.services.ui.port }}
+{{- end }}

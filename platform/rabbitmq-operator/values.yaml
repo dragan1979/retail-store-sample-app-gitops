@@ -1,0 +1,16 @@
+# Enterprise values: define resource bounds and cluster-wide settings
+clusterOperator:
+  image:
+    registry: docker.io
+    repository: rabbitmqoperator/cluster-operator
+    tag: "2.10.0"
+  resources:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 100m
+      memory: 128Mi
+# Disable the secondary messaging topology operator
+msgTopologyOperator:
+  enabled: false

@@ -1,0 +1,16 @@
+redisOperator:
+  watchNamespace: "" # Empty watches all namespaces; set to a namespace if restricting scope
+  webhook: false
+
+# controls whether the chart renders cert-manager Certificate / Issuer resources for the operator's
+# admission webhook (redisOperator.webhook).
+# Why certmanager Appears in values.yaml
+# When redisOperator.webhook is enabled, the webhook server needs a TLS certificate for webhook-service.
+# Setting certmanager.enabled: true tells the chart to let cert-manager provision and rotate that
+# webhook certificate, whereas setting certmanager.enabled: false lets Helm generate a self-signed certificate instead (or leaves webhook TLS off when webhook: false).
+# Keeping redisOperator.webhook: false and certmanager.enabled: false avoids extra webhook/certificate
+# failure modes during initial operator rollout.
+# If we later enable the admission webhook (for example, for masterSlaveAntiAffinity) and want
+# cert-manager to manage its TLS certificate rather than using a self-signed cert, set both redisOperator.webhook: true and certmanager.enabled: true.
+certmanager:
+  enabled: false

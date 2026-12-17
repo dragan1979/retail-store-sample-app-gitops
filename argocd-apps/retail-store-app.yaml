@@ -1,0 +1,75 @@
+# The {{env}}- prefix on the Argo CD Application names (prod-retail-store-app) and the values
+# (env, namespace, domain): Those come from ApplicationSet's Git File Generator in 
+# retail-store-app.yaml, which reads environments/*/config.yaml.
+# Passing those values into templates/ via Helm (helm.parameters): 
+# That requires Chart.yaml — specifically:
+# apps/secrets/Chart.yaml tells Argo CD to render apps/secrets with Helm (enabling
+# {{ .Values.env }}-... in externalsecret.yaml).
+# apps/retail-store/Chart.yaml tells Argo CD to render apps/retail-store with Helm
+# (enabling {{ .Values.domain }} in httproute.yaml for retail-store-app.yaml).
+
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: retail-store-app
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  generators:
+  # Uses the Git File Generator to watch the main branch of retail-gitops
+  # The Git File Generator is an ArgoCD ApplicationSet feature that scans a Git repository for
+  # matching JSON or YAML configuration files, reads the key-value pairs inside each file, and automatically
+  # generates one ArgoCD Application per file using those values as template variables.
+    - git:
+        repoURL: https://dev.azure.com/my-learning2026/DevOpsLearning/_git/retail-gitops
+        revision: main
+  # Finds every matching config.yaml file (for example, environments/dev/config.yaml and environments/prod/config.yaml), parses its YAML keys (env and namespace), and passes them as {{env}} and {{namespace}} variables into the template block below—one iteration per file.
+        files:
+          - path: "environments/*/config.yaml"
+  template:
+    metadata:
+      name: "{{env}}-retail-store-app"
+    spec:
+      project: default
+    # Points to path: apps/retail-store, where ArgoCD detects Chart.yaml and renders
+    # apps/retail-store/templates/*.yaml with Helm.
+      source:
+        repoURL: https://dev.azure.com/my-learning2026/DevOpsLearning/_git/retail-gitops
+        targetRevision: main
+        path: apps/retail-store
+        # Injects env={{env}}, namespace={{namespace}} and domain={{domain}}
+        #equivalent to helm template --set env=... --set namespace=... --set domain=...), overriding any fallback defaults in values.yaml
+        helm:
+          parameters:
+            - name: env
+              value: "{{env}}"
+            - name: namespace
+              value: "{{namespace}}"
+            - name: domain
+              value: "{{domain}}"
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "{{namespace}}"
+      syncPolicy:
+        automated:
+        # Deletes ExternalSecret resources from the cluster if you remove them from apps/secrets/templates/
+          prune: true
+        # Reverts any manual kubectl edit changes made directly in the cluster so Git remains the single source of truth.
+          selfHeal: true
+        # Extra flags controlling how Argo CD applies manifests
+        syncOptions:
+        # Skips Argo CD's pre-sync dry-run check if the ExternalSecret CRD doesn't exist yet during cluster bootstrap, instead of failing before the apply/retry loop even starts.
+          - SkipDryRunOnMissingResource=true
+        # Automatically retries a failed sync (for example, when external-secrets-webhook has no endpoints yet
+        retry:
+        # Retries up to 10 times before marking the sync failed.
+          limit: 10
+        # Controls the wait time between retries:
+          backoff:
+        # Waits 15 seconds before the first retry.
+            duration: 15s
+        # Multiplies the wait by 2 on each subsequent failure (15s → 30s → 60s → 120s...).
+            factor: 2
+        # Caps the maximum wait between retries at 3 minutes.
+            maxDuration: 3m

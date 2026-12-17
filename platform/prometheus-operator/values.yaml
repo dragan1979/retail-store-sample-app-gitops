@@ -1,0 +1,64 @@
+#domainName: dev-grafana.aks.com
+# all available values for the kube-prometheus-stack Helm chart are documented here:
+# https://github.com/prometheus-community/helm-charts/blob/main/charts/kube-prometheus-stack/values.yaml
+nodeExporter:
+   enabled: true
+
+# ENABLE Kubelet for container metrics
+kubelet:
+  enabled: true
+  
+grafana:
+  service:
+    type: NodePort
+    nodePort: 30300
+
+# DISABLE EKS-Managed Control Plane scraping (these don't exist on user nodes)
+kubeEtcd:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeProxy:
+  enabled: false
+
+# Standard memory/CPU requests to keep Prometheus stable
+# if serviceMonitorSelectorNilUsesHelmValues: true and serviceMonitorSelector is empty (or not {}), 
+# kube-prometheus-stack defaults serviceMonitorSelector to match release: <helm-release-name>, so any ServiceMonitor Prometheus
+# is expected to scrape needs that matching label (for example release: monitoring).
+prometheus:
+  prometheusSpec:
+    # --- ALLOW DISCOVERY ACROSS ALL NAMESPACES & LABELS ---
+    # Disables the default Helm chart behavior that automatically injects a release: helm-release-name label requirement into Prometheus's label selector when serviceMonitorSelector is empty.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    # # Sets the target label filter to match all labels (empty selector), allowing Prometheus to scrape any ServiceMonitor regardless of what labels are attached to it.
+    serviceMonitorSelector: {}
+    # used in older versions of kube-prometheus-stack (v45.0.0 and earlier) instead of serviceMonitorSelectorNilUsesHelmValues: false 
+    #  matchLabels: {}
+    # Removes namespace restrictions (empty namespace selector), instructing the Prometheus Operator to watch for and discover ServiceMonitor resources across every namespace in your Kubernetes cluster, rather than only in the monitoring namespace.
+    serviceMonitorNamespaceSelector: {}
+    # used in older versions of kube-prometheus-stack (v45.0.0 and earlier) instead of serviceMonitorNamespaceSelector: {}
+    # matchNames: {}
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: 1000m
+        memory: 2Gi
+    # First check the StorageClass names available on prod-retail-store-aks, and after committing the values.yaml change to retail-gitops and letting ArgoCD sync prometheus-operator, verify that the PVC and Azure Disk bind:
+    # az aks command invoke \
+    # --resource-group aks-resource-group \
+    # --name prod-retail-store-aks \
+    # --command "kubectl get storageclass && kubectl get pvc,pv -n monitoring"
+    storageSpec:
+           volumeClaimTemplate:
+             spec:
+    #           # Use gp3 (provisioned dynamically by the AWS EBS CSI Driver)
+               storageClassName: managed-csi
+               accessModes:
+                 - ReadWriteOnce
+               resources:
+                 requests:
+                   storage: 10Gi

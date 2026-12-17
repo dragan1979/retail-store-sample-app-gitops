@@ -1,0 +1,33 @@
+# https://github.com/bitnami/charts/tree/main/bitnami/rabbitmq-cluster-operator
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: rabbitmq-operator
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  sources:
+    - repoURL: registry-1.docker.io/bitnamicharts
+      chart: rabbitmq-cluster-operator
+      targetRevision: 4.3.8
+      helm:
+        releaseName: rabbitmq-cluster-operator
+        valueFiles:
+          - $values/platform/rabbitmq-operator/values.yaml
+    - repoURL: https://dev.azure.com/my-learning2026/DevOpsLearning/_git/retail-gitops
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: rabbitmq-system
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true

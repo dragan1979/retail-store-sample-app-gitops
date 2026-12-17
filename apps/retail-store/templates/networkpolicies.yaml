@@ -1,0 +1,307 @@
+# kubectl get pods -n prod-retail-store --show-labels
+# Deny all
+# Kubernetes NetworkPolicy is always written from the destination pod's perspective (like a bouncer standing at that pod's door):
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+# Allow from catalog pod connection to catalog db on port 3306
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-catalog-to-db
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: catalog-db
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: catalog
+      ports:
+        - protocol: TCP
+          port: 3306
+   {{/* # catalog-db-1/2/3 need to talk to each other on 5672 */}}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: catalog-db
+   {{/* # Also allow catalog-db-metrics if it scrapes 3306: service/catalog-db-metrics (output of kubectl get svc -n prod-retail-store) */}}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: catalog-db-metrics
+    {{/* Database catalogdb, User catalog-user, and Grant catalog-user-grant all show dial tcp 172.16.3.191:3306: i/o timeout because mariadb-operator runs in
+      the mariadb-system namespace, and allow-from-catalog-to-db didn't allow mariadb-system on port 3306—so
+     catalog_user was never created!
+    */}}
+      ports:
+        - protocol: TCP
+          port: 3306
+ 
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mariadb-system
+      ports:
+        - protocol: TCP
+          port: 3306
+
+---
+# envoy-gateway-system → ui:8080
+# NetworkPolicy is stateful—once allow-gateway-to-ui lets Envoy (envoy-gateway-system) connect to
+# ui:8080, return traffic from ui back to Envoy is automatically allowed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-gateway-envoy-to-ui
+  namespace: {{ .Release.Namespace }}
+spec:
+ {{/* # Which pod is being protected (the destination / the door being guarded).
+ # destination at the top in podSelector */}}
+  podSelector:
+    matchLabels:
+      app: ui
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+       {{/* # Source: Which caller is allowed in (from: is the clue). */}}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: envoy-gateway-system
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# checkout → orders (8080)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-checkout-to-orders
+  namespace: {{ .Release.Namespace }}
+spec:
+ {{/* # Destination: Which pod wears this policy (whose door is being guarded) */}}
+  podSelector:
+    matchLabels:
+      app: orders
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+   {{/* # Source: Which caller is allowed in (from: is the clue). */}}
+        - podSelector:
+            matchLabels:
+              app: checkout
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# Allow from UI to all backend pods
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-ui-to-backends
+  namespace: {{ .Release.Namespace }}
+spec:
+  {{/* # Destination: Which pod wears this policy (whose door is being guarded) */}}
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - cart
+          - catalog
+          - checkout
+          - orders
+  policyTypes:
+    - Ingress
+   {{/* # Source: Which caller is allowed in (from: is the clue). */}}
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: ui
+      ports:
+        - protocol: TCP
+          port: 8080
+
+---
+# Allow from cart → cart-db (8000)
+ 
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-cart-to-cart-db
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: cart-db
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: cart
+      ports:
+        - protocol: TCP
+          port: 8000
+    
+---
+# Allow from orders → orders-db (5432)
+ 
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-orders-to-orders-db
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: orders-db
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: orders
+      ports:
+        - protocol: TCP
+          port: 5432
+{{/* # orders-db-1/2/3 need to talk to each other on 5432 */}}
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: orders-db
+
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+    
+      {{/* RabbitMQ operator management API  */}}
+      ports:
+        - protocol: TCP
+          port: 8000
+---
+# Allow from orders → orders-rabbitmq (5672)
+ 
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-orders-to-rabbitmq
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: orders-rabbitmq
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: orders
+      ports:
+        - protocol: TCP
+          port: 5672
+{{/* # orders-rabbitmq-1/2/3 need to talk to each other on 5672 */}}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: orders-rabbitmq
+
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: rabbitmq-system
+    {{/* RabbitMQ operator management API  */}}
+      ports:
+        - protocol: TCP
+          port: 15672
+         
+
+
+# Allow from checkout → checkout-redis (6379)
+--- 
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-checkout-to-checkout-redis
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: checkout-redis
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: checkout
+      ports:
+        - protocol: TCP
+          port: 6379
+{{/* Used by checkout-redis-sentinel pods (which share app.kubernetes.io/component: checkout-redis) for health checks and master failover. */}}
+        - protocol: TCP
+          port: 26379
+{{/* # checkout-redis-1/2/3 need to talk to each other on 6372 */}}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: checkout-redis
+{{/* redis-exporter runs as a sidecar inside the same checkout-redis-0/1/2 pod and talks to Redis over localhost:6379, which NetworkPolicy never blocks.
+ OpsTree's redis-operator runs in the redis-operator namespace and connects to Redis (6379) and Sentinel (26379) to configure replication and apply the redis-role=master pod label
+*/}}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: redis-operator
+      ports:
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 26379
+---
+# Allow traffic from monitoring namespace
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-monitoring-scrape
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8080   # app microservices
+        - protocol: TCP
+          port: 9104   # catalog-db-metrics
+    {{/* 9121 (redis-exporter): Used only by Prometheus (monitoring namespace in allow-monitoring-scrape) to scrape metrics—checkout never connects to 9121  */}}
+        - protocol: TCP
+          port: 9121   # checkout-redis (redis-exporter)
+        - protocol: TCP
+          port: 9187   # orders-db (CNPG metrics)
+        - protocol: TCP
+          port: 15692  # orders-rabbitmq (Prometheus plugin)

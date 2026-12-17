@@ -1,0 +1,24 @@
+# Instructs Helm to install and manage __cert-manager's own Custom Resource Definitions (CRDs)
+# Cert-manager relies on custom Kubernetes resources to work, such as:
+#  - `Certificate`
+#  - `Issuer` / `ClusterIssuer`
+#  - `CertificateRequest`
+# - By setting this to `true`, the Helm chart automatically creates these CRDs in the cluster so we
+# don't have to install them manually via `kubectl apply`.
+
+
+crds:
+  enabled: true
+
+config:
+  apiVersion: controller.config.cert-manager.io/v1alpha1
+  kind: ControllerConfiguration
+# Enables cert-manager's native controller for the __Kubernetes Gateway API__.
+#- By default, cert-manager only watches traditional Kubernetes `Ingress` resources for TLS certificate generation.
+#- When `enableGatewayAPI: true` is enabled, cert-manager starts watching Kubernetes __`Gateway`__ and __`HTTPRoute`__ resources as well.
+# - When you create a `Gateway` with a TLS listener, cert-manager will automatically issue and renew TLS certificates for it (e.g., via Let's Encrypt).
+# Without enabling this in cert-manager's config, cert-manager ignores Gateway API objects even when
+# the Gateway API CRDs are already installed in the cluster. (In newer cert-manager releases, gatewayAPI.enabled: true is the newer field name replacing enableGatewayAPI: true, while the old field still works.)
+# cert-manager uses that setting inside platform/cert-manager/values.yaml to turn on cert-manager's own Gateway API integration (watching Gateway annotations and creating temporary HTTPRoute objects for ACME HTTP-01 challenges), not to install the Gateway API CRDs themselves.
+# We separate gateway-api.yaml manifest installs the upstream Gateway API CRDs (Gateway, HTTPRoute, etc.), while platform/cert-manager/values.yaml tells the cert-manager controller that it is allowed to interact with those Gateway resources once they exist.
+  enableGatewayAPI: true

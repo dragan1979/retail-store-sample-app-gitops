@@ -1,0 +1,168 @@
+{{- /*
+EXPLANATION OF THE MERGE FUNCTION VS. DEFAULT FUNCTION:
+
+1. The limits of 'default' (The "Either/Or" Bouncer)
+   If you use 'default', Helm looks at your service's probe and says:
+   - "Is this completely empty? Yes? I will use the Global one."
+   - "Does this have even a single line of code? Yes? Then I will 
+      throw the Global one in the trash and ONLY use yours."
+   It refuses to mix them together, which leaves missing fields blank.
+
+2. The power of 'merge' (The "Mixer")
+   The 'merge' function aggressively mashes two dictionaries together 
+   into one single, complete dictionary. This enables Partial Overrides!
+
+3. Order of Precedence
+   The FIRST dictionary you list wins any tie-breakers. 
+   When Helm runs: merge ($service.livenessProbe) ($.Values.global.livenessProbe)
+   
+   - Dict A (Service Override): [ initialDelaySeconds: 20 ]
+   - Dict B (Global Fallback):  [ initialDelaySeconds: 40, timeoutSeconds: 5 ]
+   
+   Helm keeps the 20 seconds from Dict A. Since Dict A is missing 
+   the timeout, it borrows it from Dict B to fill in the gaps.
+   
+   - Result: [ initialDelaySeconds: 20, timeoutSeconds: 5 ]
+   {{- $mysql := .Values.global.mysql | default dict }}, you are telling Helm:
+
+"Go fetch the global.mysql block from the values file. If the developer completely deleted that block, 
+don't panic and return nil. Instead, silently replace it with an empty dictionary {} and save that into the 
+$mysql variable."
+
+
+$ and . (dot)
+
+Think of . (dot) as "where I am right now" and $ (dollar) as "the root of the entire chart."
+
+1. Outside Any range or with Block
+At the top level of a template file, . and $ are identical—both point to the root chart context (.Values, .Release, .Chart).
+
+.Release.Namespace and $.Release.Namespace return the exact same value (retail-store).
+
+2. Inside a range or with Block (Where . Changes)
+Whenever you enter a {{- range ... }} or {{- with ... }} block, Helm reassigns . to the current item being looped
+over, while $ stays permanently anchored to the roo
+*/ -}}
+
+{{- /* VALIDATIONS */ -}}
+{{- range $name, $service := .Values.services }}
+{{- if $n := required "A valid service name is required" $name }}{{- end }}
+{{- end }}
+
+
+{{- range $name, $service := .Values.services }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+{{- /*
+Creates a new variable $replicas (:=) and sets its baseline value from .Values.global.replicas
+The $ at the start of $.Values ensures Helm looks at the root .Values context even though this code runs
+inside a range loop (where a plain . points to the current service instead of the root).
+If global.replicas is omitted or empty in values.yaml, | default 1 sets $replicas to 1
+*/}}
+{{- $replicas := $.Values.global.replicas | default 1 -}}
+{{- /*
+Checks whether the current service's dictionary ($service, such as services.cart) explicitly defines
+a replicas key.Using hasKey instead of default allows you to explicitly set replicas: 0 on a service
+to scale it down to zero without Helm treating 0 as "empty" and overwriting it with global.replicas.
+*/}}
+{{- if hasKey $service "replicas" -}}
+{{- /*
+If the service defines its own replicas key, overwrites $replicas (=) with that service's exact value
+(for example, 1 for cart while everything else stays at 2).
+*/}}
+  {{- $replicas = $service.replicas -}}
+{{- end }}
+spec:
+  replicas: {{ $replicas }}
+  selector:
+    matchLabels:
+      app: {{ $name }}
+  template:
+    metadata:
+      labels:
+        app: {{ $name }}
+    spec:
+    {{- /*
+    To prevent multiple replicas of the same microservice from landing on the exact same node—and to avoid
+    blocking Karpenter when it only has a single worker node—use preferredDuringSchedulingIgnoredDuringExecution (podAntiAffinity) inside your Deployment pod spec (templates/app-deployment.yaml).
+    Why preferredDuringScheduling Beats requiredDuringScheduling on Karpenter ?
+    requiredDuringSchedulingIgnoredDuringExecution (Hard rule): Forces Kubernetes to spin up a second VM even if
+    one VM easily fits both pods—fighting Karpenter's bin-packing on stateless-pool and causing pods to get stuck Pending if your NodePool
+    hits limits.cpu.
+    preferredDuringSchedulingIgnoredDuringExecution (Soft rule, weight: 100): Tells the scheduler to spread
+    replicas across separate nodes whenever 2 or more nodes exist (so a node drain or crash never takes down both replicas), 
+    while still allowing both replicas to share 1 node during low-traffic consolidation.
+    */}}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values:
+                        - {{ $name }}
+                topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+      {{- with $service.initContainers }}
+      initContainers:
+         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: {{ $name }}
+          image: my2026registry.azurecr.io/{{ $name }}:{{ $service.imageTag | default $.Values.global.imageTag }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: {{ $service.port }}
+              protocol: TCP
+          {{- with $service.env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          
+          {{- $readines := merge ($service.readinessProbe | default dict) $.Values.global.readinessProbe }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            {{- if eq $name "orders" }}
+            readOnlyRootFilesystem: false
+            {{- else }}
+            readOnlyRootFilesystem: true
+            {{- end }}
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_BIND_SERVICE"]
+          readinessProbe:
+            {{- toYaml $readines | nindent 12 }}
+          {{- $liveness := merge ($service.livenessProbe | default dict) $.Values.global.livenessProbe }}
+          {{- if $liveness }}
+          livenessProbe:
+            {{- toYaml $liveness | nindent 12 }}
+          {{- end }}
+          {{- $resources := merge ($service.resources | default dict) $.Values.global.defaultResources }}
+          {{- if $resources }}
+          resources:
+            {{- toYaml $resources | nindent 12 }}
+          {{- end }}
+         {{if eq $name "cart" }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+           sizeLimit: 256Mi
+         {{- end }}   
+         
+---    
+{{- end }}

@@ -1,0 +1,304 @@
+global:
+  # app.kubernetes.io/instance groups all resources belonging to one specific deployment/release of the whole
+  # application, while app.kubernetes.io/component identifies the specific microservice role within that application.
+  instanceName: "aks-project"
+  pdb:
+    enabled: true
+  replicas: 2
+  imagePullPolicy: Always
+  imageTag: "latest"
+  defaultResources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  readinessProbe:
+    httpGet:
+      path: /health
+      port: 8080
+    initialDelaySeconds: 5
+    successThreshold: 1
+    periodSeconds: 5
+    timeoutSeconds: 3
+  livenessProbe:
+    httpGet:
+      path: /health
+      port: 8080
+    initialDelaySeconds: 15
+    periodSeconds: 10
+    timeoutSeconds: 3
+  monitoring:
+    enabled: true
+  # must match the name of a StorageClass in your cluster, or be left empty to use the cluster's default StorageClass
+  storageClassName: "managed-csi-premium-retain"
+services:
+  cart: # <--- Then the loop runs again, and THIS becomes $name
+    port: 8080 # <--- This block becomes $service
+    replicas: 1
+    metrics:
+      path: "/actuator/prometheus"
+    imagePullPolicy: IfNotPresent
+    imageTag: "6005567bd0b323ae33c1e7e8e18c5aa72fecc532"
+    env:
+      - name: RETAIL_CART_PERSISTENCE_PROVIDER
+        value: "dynamodb"
+      - name: RETAIL_CART_PERSISTENCE_DYNAMODB_ENDPOINT
+        value: "http://cart-db:8000"
+      - name: RETAIL_CART_PERSISTENCE_DYNAMODB_TABLE_NAME
+        value: "Items"
+      - name: RETAIL_CART_PERSISTENCE_DYNAMODB_CREATE_TABLE
+        value: "true"
+      - name: AWS_REGION
+        value: "eu-south-1"
+      - name: AWS_ACCESS_KEY_ID
+        value: "local"
+      - name: AWS_SECRET_ACCESS_KEY
+        value: "local"
+      - name: SPRING_PROFILES_ACTIVE
+        value: "prod"
+      - name: JAVA_TOOL_OPTIONS
+        value: "-Djava.io.tmpdir=/tmp"
+    initContainers:
+      - name: wait-for-cart-db
+        image: busybox:1.36
+        command: ["sh", "-c", "until nc -z cart-db 8000; do echo 'waiting for cart-db:8000'; sleep 2; done"]
+    prometheus: true
+    readinessProbe:
+      httpGet:
+        path: /actuator/health/readiness
+    livenessProbe:
+      httpGet:
+        path: /actuator/health/liveness
+    pdb:
+      enabled: true
+  catalog:
+    metrics:
+      path: "/metrics"
+    secret: "catalog-db-credentials"
+    port: 8080
+    imagePullPolicy: IfNotPresent
+    imageTag: "6005567bd0b323ae33c1e7e8e18c5aa72fecc532"
+    env:
+      - name: RETAIL_CATALOG_PERSISTENCE_PROVIDER
+        value: "mysql"
+      - name: RETAIL_CATALOG_PERSISTENCE_ENDPOINT
+        # # output of: kubectl get endpoints -n retail-store (need to get primary endpoint of checkout-redis)
+        value: "catalog-db-primary:3306"
+      - name: RETAIL_CATALOG_PERSISTENCE_DB_NAME
+        value: "catalogdb"
+      - name: RETAIL_CATALOG_PERSISTENCE_USER
+        value: "catalog_user"
+      - name: RETAIL_CATALOG_PERSISTENCE_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: catalog-db-credentials
+            key: catalog-db-password
+      - name: RETAIL_CATALOG_PERSISTENCE_CONNECT_TIMEOUT
+        value: "5"
+    initContainers:
+      - name: wait-for-catalog-db
+        image: busybox:1.36
+        imagePullPolicy: IfNotPresent
+        command:
+          - sh
+          - -c
+          - |
+            until nc -z -w 2 catalog-db-primary 3306; do
+              echo "Waiting for catalog-db-primary:3306..."
+              sleep 2
+            done
+            echo "catalog-db-primary:3306 is reachable."
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+    readinessProbe:
+      httpGet:
+        path: /health
+    livenessProbe:
+      httpGet:
+        path: /health
+    catalog_db_size: 1Gi
+    db:
+      resources:
+        requests:
+          cpu: 250m
+          memory: 512Mi
+        limits:
+          cpu: 1000m
+          memory: 1Gi
+  checkout:
+    metrics:
+      path: "/metrics"
+    port: 8080
+    imagePullPolicy: IfNotPresent
+    imageTag: "6005567bd0b323ae33c1e7e8e18c5aa72fecc532"
+    prometheus: true
+    env:
+      - name: RETAIL_CHECKOUT_PERSISTENCE_PROVIDER
+        value: "redis"
+      - name: RETAIL_CHECKOUT_PERSISTENCE_REDIS_URL
+        # output of: kubectl get endpoints -n retail-store (need to get primary endpoint of checkout-redis)
+        value: "redis://checkout-redis-master:6379"
+      - name: RETAIL_CHECKOUT_ENDPOINTS_ORDERS
+        value: "http://orders:8080"
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+    readinessProbe:
+      httpGet:
+        path: /health
+        port: 8080
+      initialDelaySeconds: 15
+      periodSeconds: 15
+      timeoutSeconds: 15
+    livenessProbe:
+      httpGet:
+        path: /health
+        port: 8080
+      initialDelaySeconds: 15
+      periodSeconds: 10
+      timeoutSeconds: 3
+    initContainers:
+      - name: wait-for-checkout-redis
+        image: redis:7-alpine
+        imagePullPolicy: IfNotPresent
+        command:
+          - sh
+          - -c
+          - |
+            until [ "$(redis-cli -h checkout-redis-master -p 6379 ping 2>/dev/null)" = "PONG" ]; do
+            echo "Waiting for checkout-redis-master:6379 to respond PONG..."
+            sleep 2
+            done
+            echo "checkout-redis-master:6379 is healthy and ready."
+    checkout_db_size: 1Gi
+  orders:
+    metrics:
+      path: "/actuator/prometheus"
+    secrets:
+      db_root_credentials: "orders-db-superuser"
+      db_app_credentials: "orders-db-app"
+      rabbitmq_credentials: "rabbitmq-custom-credentials"
+    port: 8080
+    imagePullPolicy: IfNotPresent
+    imageTag: "6005567bd0b323ae33c1e7e8e18c5aa72fecc532"
+    prometheus: true
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+    env:
+      # Only if there is file application-prod.yml
+      - name: SPRING_PROFILES_ACTIVE
+        value: "prod"
+      - name: RETAIL_ORDERS_PERSISTENCE_PROVIDER
+        value: "postgres"
+        # output of: kubectl get endpoints -n retail-store (need to get primary endpoint of orders-db-rw)
+      - name: RETAIL_ORDERS_PERSISTENCE_ENDPOINT
+        value: "orders-db-rw:5432"
+      - name: RETAIL_ORDERS_PERSISTENCE_NAME
+        value: "orders"
+      - name: RETAIL_ORDERS_PERSISTENCE_USERNAME
+        valueFrom:
+          secretKeyRef:
+            name: orders-db-app
+            key: username
+      - name: RETAIL_ORDERS_PERSISTENCE_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: orders-db-app
+            key: password
+      - name: RETAIL_ORDERS_MESSAGING_PROVIDER
+        value: "rabbitmq"
+      - name: RETAIL_ORDERS_MESSAGING_RABBITMQ_ADDRESSES
+        value: "orders-rabbitmq:5672"
+      - name: RETAIL_ORDERS_MESSAGING_RABBITMQ_USERNAME
+        valueFrom:
+          secretKeyRef:
+            name: rabbitmq-custom-credentials
+            key: username
+      - name: RETAIL_ORDERS_MESSAGING_RABBITMQ_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: rabbitmq-custom-credentials
+            key: password
+      - name: JAVA_TOOL_OPTIONS
+        value: "-Djava.io.tmpdir=/tmp"
+    initContainers:
+      - name: wait-for-orders-db
+        image: postgres:16-alpine
+        imagePullPolicy: IfNotPresent
+        command:
+          - sh
+          - -c
+          - |
+            until pg_isready -h orders-db-rw -p 5432 -d orders -U orders_user; do
+              echo "Waiting for orders-db-rw:5432 (orders) to accept connections..."
+              sleep 2
+            done
+            echo "orders-db-rw:5432 is healthy and ready."
+    readinessProbe:
+      httpGet:
+        path: /actuator/health/readiness
+    livenessProbe:
+      httpGet:
+        path: /actuator/health/liveness
+    orders_db_size: 1Gi
+  ui:
+    port: 8080
+    metrics:
+      path: "/actuator/prometheus"
+      # enabled: false   # Excluded from Prometheus scraping
+    env:
+      - name: JAVA_OPTS
+        value: "-XX:MaxRAMPercentage=75.0 -Djava.security.egd=file:/dev/urandom"
+      - name: SERVER_TOMCAT_ACCESSLOG_ENABLED
+        value: "true"
+      - name: RETAIL_UI_SEARCH_ENABLED
+        value: "false"
+      - name: RETAIL_UI_ENDPOINTS_CATALOG
+        value: "http://catalog:8080"
+      - name: RETAIL_UI_ENDPOINTS_CARTS
+        value: "http://cart:8080"
+      - name: RETAIL_UI_ENDPOINTS_ORDERS
+        value: "http://orders:8080"
+      - name: RETAIL_UI_ENDPOINTS_CHECKOUT
+        value: "http://checkout:8080"
+    imagePullPolicy: IfNotPresent
+    imageTag: "6005567bd0b323ae33c1e7e8e18c5aa72fecc532"
+    prometheus: true
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    readinessProbe:
+      httpGet:
+        path: /actuator/health/readiness
+    livenessProbe:
+      httpGet:
+        path: /actuator/health/liveness
+cartdb:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  cart_db_size: 1Gi

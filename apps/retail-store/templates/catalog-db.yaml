@@ -1,0 +1,171 @@
+{{- /* # This MariaDB manifest instructs the MariaDB Operator to provision a 3-node primary-replica MariaDB cluster
+# named catalog-db with persistent storage and automatic primary failover.
+*/}}
+apiVersion: k8s.mariadb.com/v1alpha1
+kind: MariaDB
+metadata:
+  name: catalog-db
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: catalog-db
+    app.kubernetes.io/part-of: catalog
+    app: catalog-db
+spec:
+  affinity:
+    podAntiAffinity:
+    {{/* 
+       Ensures that catalog-db pods are scheduled on different nodes to avoid single-node failure.
+    */}}
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/instance: catalog-db
+            topologyKey: kubernetes.io/hostname
+  {{/*
+  These nodeSelectors and tolerations are only needed for Karpenter-managed clusters with two node pools: stateful-pool and stateless-pool.
+  And only for StatefulSets that need to be pinned to stateful-pool (like catalog-db) while stateless microservices (like catalog) can land on stateless-pool.
+  A toleration (workload=stateful:NoSchedule) only allows the pod onto stateful-pool; 
+  because stateless-pool has no taint, Karpenter could still schedule the DB pod onto stateless-pool.
+  nodeSelector forces the choice: Matching nodeSelector + tolerations guarantees DB pods only land on
+  stateful-pool (WhenEmpty), while stateless microservices (without the toleration) only land on stateless-pool (WhenEmptyOrUnderutilized).
+  */}}
+  nodeSelector:
+    karpenter.sh/nodepool: stateful-pool
+  tolerations:
+    - key: workload
+      operator: Equal
+      value: stateful
+      effect: NoSchedule
+  image: mariadb:11.4
+    {{- with $.Values.services.catalog.db.resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  imagePullPolicy: IfNotPresent
+  rootPasswordSecretKeyRef:
+    name: {{ .Values.services.catalog.secret}}
+    key: mysql-root-password
+  {{- /* # Creates a 3-pod StatefulSet (1 primary + 2 replicas) so majority quorum is preserved if one node fails. */}}
+  replicas: 3
+  {{- /* # Provisions a dedicated PersistentVolumeClaim per pod (catalog-db-0, catalog-db-1, catalog-db-2)
+   using cluster's default StorageClass so data persists across pod restarts.
+   Must match clustername deined in gitops infrastructure/storage folder. */}}
+  storage:
+    size: {{ $.Values.services.catalog.catalog_db_size }}
+    {{- with $.Values.global.storageClassName }}
+    storageClassName: {{ . }}
+    {{- end }}
+
+  {{- /* # The galera block switches catalog-db from asynchronous/semi-sync replication to synchronous multi-node clustering. */}}
+  galera:
+    enabled: true
+    {{- /* # Sets the SST (Snapshot State Transfer) to mariabackup (non-blocking physical backup), which is faster and safer than mysqldump or rsync when syncing larger databases. */}}
+    sst: mariabackup
+    {{- /* # Designates catalog-db-0 as the preferred primary pod (catalog-db-primary Service routes writes to this pod) to avoid Galera write-set certification deadlocks that happen when apps write concurrently to multiple Galera nodes. */}}
+    primary:
+      podIndex: 0
+      {{- /* # Tells the operator to automatically update podIndex and repoint catalog-db-primary to a healthy node (catalog-db-1 or catalog-db-2) if the active primary fails. */}}
+      autoFailover: true
+  {{- if .Values.global.monitoring.enabled }}
+  metrics:
+    enabled: true
+    exporter:
+      image: prom/mysqld-exporter:v0.15.1
+      imagePullPolicy: IfNotPresent
+    {{- /*
+    When mariadb-operator creates a ServiceMonitor for catalog-db, it needs to know what labels to attach so that
+    Prometheus instance discovers it. By default, kube-prometheus-stack configures Prometheus with a strict label
+    filter (serviceMonitorSelector)
+    and the value monitoring comes directly from the Helm release name we used when installing kube-prometheus-stack
+    (helm upgrade --install monitoring.The first argument after --install (monitoring) is the Helm release name
+    Why serviceMonitor.prometheusRelease: monitoring Is Only on MariaDB
+    CRD-specific APIs: MariaDB k8s.mariadb.com/v1alpha1 exposes spec.metrics.serviceMonitor.prometheusRelease
+    so mariadb-operator stamps the matching release label onto the ServiceMonitor it generates. 
+    Other custom resources (such as CloudNativePG Cluster, Redis / RedisCluster, RabbitmqCluster) or
+    standard Deployments/Services do not share that exact CRD field name or structure.
+
+    Prometheus.prometheusSpec sets serviceMonitorSelectorNilUsesHelmValues: false, serviceMonitorSelector.matchLabels: {},
+    and serviceMonitorNamespaceSelector.matchNames: [], meaning Prometheus scrapes matching 
+    ServiceMonitor and PodMonitor objects across all namespaces without needing a release label.
+    Prometheus will only scrape ServiceMonitors with label release=monitoring, and mariadb-operator
+    will automatically add that label to the ServiceMonitor it creates for catalog-db.
+    Find out release name:
+     helm list -n monitoring               
+     NAME NAMESPACE       REVISION        UPDATED                                 STATUS      CHART                            APP VERSION
+     monitoring      monitoring      2               2026-11-30 10:28:41.7179214 +0100 CET   deployed    kube-prometheus-stack-94.1.0     v0.95.2
+     The operator handles the exporter sidecar and metrics port automatically.
+     mariadb-operator creates servicemonitor/catalog-db automatically when spec.metrics.serviceMonitor is set.    
+   */}}
+   
+    serviceMonitor:
+      prometheusRelease: monitoring
+    {{- /*
+      Sets the scrape frequency—how often Prometheus initiates an HTTP GET request to the target's /metrics endpoint.
+    */}}
+      interval: 15s
+     {{- /*
+     Sets the maximum wait time for the target to finish returning its complete metrics payload on a single scrape.
+    */}}
+      scrapeTimeout: 10s
+  {{- end }}
+---
+{{- /*
+# Because catalog expects catalogdb and catalog_user to exist already, create them declaratively
+# in retail-store using MariaDB Operator custom resources (Database, User, Grant):
+*/}}
+apiVersion: k8s.mariadb.com/v1alpha1
+kind: Database
+metadata:
+  name: catalogdb
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: catalog-db
+    app.kubernetes.io/part-of: catalog
+spec:
+  mariaDbRef:
+    name: catalog-db
+  name: catalogdb
+  characterSet: utf8mb4
+  collate: utf8mb4_general_ci
+---
+apiVersion: k8s.mariadb.com/v1alpha1
+kind: User
+metadata:
+  name: catalog-user
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: catalog-db
+    app.kubernetes.io/part-of: catalog
+spec:
+  mariaDbRef:
+    name: catalog-db
+  name: catalog_user
+  passwordSecretKeyRef:
+    name: catalog-db-credentials
+    key: catalog-db-password
+  host: "%"
+---
+apiVersion: k8s.mariadb.com/v1alpha1
+kind: Grant
+metadata:
+  name: catalog-user-grant
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: catalog-db
+    app.kubernetes.io/part-of: catalog
+spec:
+  mariaDbRef:
+    name: catalog-db
+  privileges:
+    - "ALL PRIVILEGES"
+  database: catalogdb
+  table: "*"
+  username: catalog_user
+  host: "%"
+  grantOption: false

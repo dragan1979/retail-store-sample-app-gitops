@@ -1,0 +1,97 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: orders-db
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: orders-db
+    app.kubernetes.io/part-of: orders
+    app: orders-db
+spec:
+  affinity:
+      {{/*
+  These nodeSelectors and tolerations are only needed for Karpenter-managed clusters with two node pools: stateful-pool and stateless-pool.
+  And only for StatefulSets that need to be pinned to stateful-pool (like catalog-db) while stateless microservices (like catalog) can land on stateless-pool.
+  A toleration (workload=stateful:NoSchedule) only allows the pod onto stateful-pool; 
+  because stateless-pool has no taint, Karpenter could still schedule the DB pod onto stateless-pool.
+  nodeSelector forces the choice: Matching nodeSelector + tolerations guarantees DB pods only land on
+  stateful-pool (WhenEmpty), while stateless microservices (without the toleration) only land on stateless-pool (WhenEmptyOrUnderutilized).
+  */}}
+    nodeSelector:
+      karpenter.sh/nodepool: stateful-pool
+    tolerations:
+      - key: workload
+        operator: Equal
+        value: stateful
+        effect: NoSchedule
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:16.4
+  imagePullPolicy: IfNotPresent
+{{- /*
+  # Reference to the secret containing the superuser credentials for the PostgreSQL cluster (secret generic orders-db-superuser)
+*/}}
+  superuserSecret:
+    name: {{ .Values.services.orders.secrets.db_root_credentials }}
+{{- /*
+  # Automatically create a database and a user for the application
+*/}}
+  bootstrap:
+    initdb:
+      database: orders
+      owner: orders_user
+{{- /*
+  # Reference to the secret containing the application user credentials (secret generic orders-db-app)
+  # username="orders_user"
+*/}}
+      secret:
+        name: {{ .Values.services.orders.secrets.db_app_credentials }}
+  storage:
+    size: {{ $.Values.services.orders.orders_db_size | default "1Gi" }}
+    {{- with $.Values.global.storageClassName }}
+    storageClass: {{ . }}
+        {{- end }}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+---
+{{- /*
+CloudNativePG (postgresql.cnpg.io/v1) automatically creates the database Service resources
+(orders-db-rw, orders-db-ro, orders-db-r) and exposes Prometheus metrics natively on port 9187 inside every PostgreSQL pod—without adding any sidecar container. 
+There is no ServiceMonitor for orders-db because PodMonitor replaces ServiceMonitor here—both are Prometheus Operator CRDs that feed the exact same Prometheus server.   
+Why PodMonitor Is Used Instead of ServiceMonitor:
+ServiceMonitor requires a Service exposing the metrics port: CloudNativePG's auto-created Service objects
+(orders-db-rw, orders-db-ro, orders-db-r) only expose PostgreSQL port 5432—they do not expose port 9187 (metrics). 
+Because no Service exposes port 9187, a ServiceMonitor has nothing to attach to.
+PodMonitor scrapes the Pods directly: A PodMonitor monitoring.coreos.com/v1
+skips the Service layer completely, matches the orders-db-1, orders-db-2, and orders-db-3 pods by label (cnpg.io/cluster: orders-db), 
+and scrapes container port metrics (9187) directly on every pod.
+Identical result in Prometheus: Prometheus Operator converts both ServiceMonitor and PodMonitor into identical scrape jobs
+inside Prometheus—you see orders-db under Status → Targets and query its metrics in Grafana the exact same way.   
+
+*/}}
+
+
+{{- if .Values.global.monitoring.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: orders-db
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: orders-db
+spec:
+  selector:
+    matchLabels:
+      cnpg.io/cluster: orders-db
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+{{- end }}

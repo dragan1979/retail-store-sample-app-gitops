@@ -1,0 +1,31 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: postgres-operator
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  sources:
+   - repoURL: https://cloudnative-pg.github.io/charts
+     chart: cloudnative-pg
+     targetRevision: 0.29.2
+     helm:
+        valueFiles:
+          - $values/platform/postgres-operator/values.yaml
+   - repoURL: https://dev.azure.com/my-learning2026/DevOpsLearning/_git/retail-gitops
+     targetRevision: main
+     ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cnpg-system
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true

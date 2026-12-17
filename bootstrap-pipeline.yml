@@ -1,0 +1,434 @@
+trigger: none
+
+pool:
+  vmImage: 'ubuntu-24.04'
+
+variables:
+  - group: retail-gitops-secrets
+  - name: azureServiceConnectionName
+    value: 'azure'
+  - name: tempNodeVmSize
+    value: 'Standard_B2s_v2'
+  - name: gitOpsRepoUrl
+    value: 'https://dev.azure.com/my-learning2026/DevOpsLearning/_git/retail-gitops'
+
+stages:
+- stage: BootstrapArgoCD
+  displayName: 'Bootstrap Argo CD on Private AKS'
+  jobs:
+  - job: InstallAndSync
+    displayName: 'Install Argo CD and Apply Root App'
+    steps:
+    - checkout: self
+
+    # Downloads User assigned managed entity ClientId captured in Terraform pipeline as artifact
+
+    - task: DownloadPipelineArtifact@2
+      displayName: 'Download Handoff Artifact from Terraform pipeline'
+      inputs:
+        buildType: 'specific' # or 'latestFromBranch' if you prefer latest on main
+        project: '$(System.TeamProject)'
+        definition: 9 # Pipeline name or ID for azure-pipelines.yml
+        buildVersionToDownload: 'latest'
+        artifactName: 'vault-handoff'
+        targetPath: '$(Pipeline.Workspace)/vault-handoff'
+
+
+    - task: AzureCLI@2
+      displayName: 'Import variables from artifacts'
+      env:
+        PAT_TOKEN: $(AZURE_PAT)
+      inputs:
+        azureSubscription: '$(azureServiceConnectionName)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        workingDirectory: '$(System.DefaultWorkingDirectory)/bootstrap'
+        inlineScript: |
+          set -euo pipefail
+  
+          # Automatically exports any variable we assign or source so child processes can see it
+          # Turns auto-export ON (set -a) before sourcing vault-handoff.env so child commands inside this task inherit those variables, then turns auto-export OFF (set +a) right after so later local variables in the same script aren't auto-exported.
+          set -a
+          . "$(Pipeline.Workspace)/vault-handoff/vault-handoff.env"
+          # turn off export
+          set +a
+          : "${UAMI_CLIENT_ID:?Missing UAMI_CLIENT_ID from vault-handoff artifact}"
+          : "${UAMI_CLIENT_READER_ID:?Missing UAMI_CLIENT_READER_ID from vault-handoff artifact}"
+          : "${K8S_SA_NAME:?Missing K8S_SA_NAME from vault-handoff artifact}"
+          : "${K8S_SA_NAME_READER:?Missing K8S_SA_NAME_READER from vault-handoff artifact}"
+          : "${SECRET_NAMES:?Missing SECRET_NAMES from vault-handoff artifact}"
+          : "${TARGET_NS:?Missing TARGET_NS from vault-handoff artifact}"
+          : "${AKS_CLUSTER_NAME:?Missing AKS_CLUSTER_NAME from vault-handoff artifact}"
+          : "${AKS_RESOURCE_GROUP_NAME:?Missing AKS_RESOURCE_GROUP_NAME from vault-handoff artifact}"
+          : "${VAULT_URI:?Missing VAULT_URI from vault-handoff artifact}"
+          : "${VAULT_NAME:?Missing VAULT_NAME from vault-handoff artifact}"
+
+          # Export variables to next tasks in pipeline
+  
+          echo "##vso[task.setvariable variable=UAMI_CLIENT_ID]$UAMI_CLIENT_ID"
+          echo "##vso[task.setvariable variable=UAMI_CLIENT_READER_ID]$UAMI_CLIENT_READER_ID"
+          echo "##vso[task.setvariable variable=TARGET_NS]$TARGET_NS"
+          echo "##vso[task.setvariable variable=K8S_SA_NAME]$K8S_SA_NAME"
+          echo "##vso[task.setvariable variable=K8S_SA_NAME_READER]$K8S_SA_NAME_READER"
+          echo "##vso[task.setvariable variable=AKS_CLUSTER_NAME]$AKS_CLUSTER_NAME"
+          echo "##vso[task.setvariable variable=AKS_RESOURCE_GROUP_NAME]$AKS_RESOURCE_GROUP_NAME"
+          echo "##vso[task.setvariable variable=VAULT_URI]$VAULT_URI"
+          echo "##vso[task.setvariable variable=VAULT_NAME]$VAULT_NAME"
+          echo "##vso[task.setvariable variable=SECRET_NAMES]$SECRET_NAMES"
+
+    # Why Karpenter Requires a Temporary Bootstrap Node
+    # In a Karpenter-enabled AKS setup, the initial system node pool typically carries 
+    # CriticalAddonsOnly=true:NoSchedule so user and platform controllers do not crowd out CoreDNS, Konnectivity, or AKS system agents.
+    # Before Karpenter is installed and configured (with its AKSNodeClass and NodePool CRDs), nothing can provision new untainted worker nodes.
+    # Meanwhile, the Karpenter controller itself—and ArgoCD—cannot schedule onto the tainted system node pool unless they tolerate CriticalAddonsOnly or have an untainted node available.
+    # Adding the temporary untainted tmpboot node pool gives Karpenter (and ArgoCD) a place to land during bootstrap.
+    # Once Karpenter is running and provisions its own managed worker nodes, we can safely delete tmpboot
+    # and let Karpenter scale nodes dynamically from that point forward.
+    # --file <filename> inside az aks command invoke copies the YAML file from Azure DevOps build agent
+    # (ubuntu-latest) into the isolated temporary command pod running inside private AKS cluster. 
+    # It does not execute or apply the file—it only places it into the working directory inside that remote pod so the script can see it.
+
+    - task: AzureCLI@2
+      displayName: 'Add Temporary Untainted Bootstrap Node Pool'
+      inputs:
+        azureSubscription: '$(azureServiceConnectionName)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          set -euo pipefail
+          export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+          POOL_URI="https://management.azure.com/subscriptions/${ARM_SUBSCRIPTION_ID}/resourceGroups/${AKS_RESOURCE_GROUP_NAME}/providers/Microsoft.ContainerService/managedClusters/${AKS_CLUSTER_NAME}/agentPools/tmpboot?api-version=2026-06-01"
+          az rest --method put --uri "$POOL_URI" --body '{
+              "properties": { "count": 1, "vmSize": "Standard_D4s_v3", "mode": "User", "osType": "Linux" }
+            }'
+
+            while true; do
+              STATE=$(az rest --method get --uri "$POOL_URI" --query "properties.provisioningState" -o tsv)
+              case "$STATE" in
+                Succeeded) break ;;
+                Failed|Canceled) echo "tmpboot failed: $STATE"; exit 1 ;;
+                *) sleep 15 ;;
+              esac
+            done
+          sleep 60
+
+
+    - task: AzureCLI@2
+      displayName: 'Seed Key Vault Secrets via AKS Workload Identity'
+      inputs:
+        azureSubscription: '$(azureServiceConnectionName)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          set -euo pipefail
+           # don't exit immediately on error so we can capture the remote exit code and pod logs for diagnostics
+          WORKSPACE_DIR="${WORKSPACE_DIR:-$PWD}"
+          mkdir -p "$WORKSPACE_DIR"
+                    # generates Kubernetes resources:
+                    # Namespace: Ensures retail-store exists.
+                    # ServiceAccount: Annotated with azure.workload.identity/client-id pointing to uami_client_id.
+                    # Job (kv-secret-seeder): Labeled with azure.workload.identity/use: "true" so the AKS Workload
+                    # Identity webhook automatically mounts the projected OIDC token file ($AZURE_FEDERATED_TOKEN_FILE)
+                    # and injects $AZURE_CLIENT_ID and $AZURE_TENANT_ID.
+                    # envsubst is a small command-line utility (part of GNU gettext) that reads text from standard input, replaces references to environment variables with their values, and writes the result to standard output.
+          cat <<'EOF' | envsubst '$TARGET_NS $K8S_SA_NAME $K8S_SA_NAME_READER $UAMI_CLIENT_ID $UAMI_CLIENT_READER_ID $VAULT_NAME $SECRET_NAMES' \
+            > "$WORKSPACE_DIR/kv-seeder-manifest.yaml"
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: ${TARGET_NS}
+          ---
+          apiVersion: v1
+          kind: ServiceAccount
+          metadata:
+              name: ${K8S_SA_NAME}
+              namespace: ${TARGET_NS}
+              # tells the AKS Azure Workload Identity mutating webhook which Azure User-Assigned
+              # Managed Identity (UAMI) to bind to pods running under that Kubernetes ServiceAccount.
+              annotations:
+                    azure.workload.identity/client-id: "${UAMI_CLIENT_ID}"
+          ---
+          apiVersion: v1
+          kind: ServiceAccount
+          metadata:
+              name: ${K8S_SA_NAME_READER}
+              namespace: ${TARGET_NS}
+              annotations:
+                    azure.workload.identity/client-id: "${UAMI_CLIENT_READER_ID}"
+          ---
+
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+              name: kv-secret-seeder
+              namespace: ${TARGET_NS}
+          spec:
+            ttlSecondsAfterFinished: 120
+            backoffLimit: 0
+            template:
+              metadata:
+                labels:
+                  azure.workload.identity/use: "true"
+              spec:
+                  serviceAccountName: ${K8S_SA_NAME}
+                  restartPolicy: Never
+                  containers:
+                    - name: seeder
+                      image: mcr.microsoft.com/azure-cli:latest
+                      env:
+                        - name: VAULT_NAME
+                          value: "${VAULT_NAME}"
+                        - name: SECRET_NAMES
+                          value: "${SECRET_NAMES}"
+                      command:
+                        - /bin/bash
+                        - -c
+                        - |
+                          # forces a script to abort immediately when something goes wrong, rather than continuing with broken state.
+                          set -euo pipefail
+                          # Logs into Azure inside the container using the federated token
+                          az login --service-principal \
+                            -u "$AZURE_CLIENT_ID" -t "$AZURE_TENANT_ID" \
+                            --federated-token "$(cat "$AZURE_FEDERATED_TOKEN_FILE")" --output none
+                          
+
+                          # Loops through SECRET_NAMES (converting commas to spaces with ${SECRET_NAMES//,/ }).
+                          for s in ${SECRET_NAMES//,/ }; do
+                          # Checks az keyvault secret show first: if the secret exists, it logs [SKIP]; otherwise, it generates a 24-character alphanumeric password from /dev/urandom and stores it with az keyvault secret set
+                            if az keyvault secret show --vault-name "$VAULT_NAME" --name "$s" --query id -o tsv >/dev/null 2>&1; then
+                              echo "[SKIP] Secret $s already exists."
+                            else
+                              raw="$(head -c 64 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')"
+                              pw="${raw:0:24}"
+                              az keyvault secret set --vault-name "$VAULT_NAME" --name "$s" --value "$pw" --output none
+                              echo "[CREATE] Secret $s created."
+                            fi
+                          done
+          EOF
+          
+
+                      # This block uploads rendered manifest to prod-retail-store-aks through Azure's 
+                      # control-plane command channel, monitors the Kubernetes Job until it either succeeds
+                      # or fails, captures pod diagnostics before Kubernetes deletes failed resources, and
+                      # translates the remote exit status into an Azure DevOps pass/fail result.
+                      # --output json: By default, az aks command invoke exits with 0 as long as the Azure ARM
+                      # request succeeds—even if the kubectl script inside the cluster fails. 
+                      # Capturing --output json returns a JSON object containing both the console output (.logs)
+                      # and the actual shell exit code (.exitCode) from inside the cluster.
+                      # Inside double quotes ("..."), Bash treats $ and " as special characters:
+                      # \$ (\$SECONDS, \$DEADLINE, \$COMPLETE, \$POD, \${JOB_STATE:-Timeout}): Escaping $ prevents the Azure
+                      # DevOps agent's Bash shell from expanding those variables before sending --command to Azure. 
+                      # Instead, the literal $SECONDS, $DEADLINE, 
+                      # etc. are sent into the AKS command-runner pod, so they are evaluated dynamically inside the 
+                      # cluster while the loop runs. (By contrast, $TARGET_NS is not escaped, so the pipeline agent 
+                      # fills in retail-store once before sending the command.)
+                      # \": Inside --command "...", unescaped " would close the --command string early. Escaping \" 
+                      # keeps those quotes inside the string so the remote shell on AKS receives real double quotes 
+                      # around "Complete", "Failed", "True", and "\$POD".
+                      # \( and \): Inside double quotes, $(...) is command substitution on the local agent. 
+                      # Escaping \$(...) passes $(...) literally to the remote shell so kubectl runs
+                      # inside the cluster on each loop iteration rather than once on the pipeline agent.
+                      # DEADLINE=$((SECONDS + 180)) and JOB_STATE=""SECONDS is a built-in Bash counter that increments by 1
+                      # every second. This sets a 180-second timeout deadline from right now and initializes JOB_STATE as empty.
+                      # while [ "$SECONDS" -lt "$DEADLINE" ]; do ... sleep 3; done
+                      # Loops every 3 seconds until 180 seconds have passed or break exits the loop early.
+                      # COMPLETE=$(kubectl get job kv-secret-seeder -n $TARGET_NS -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}' 2>/dev/null || true)
+                      # Queries the kv-secret-seeder Job's .status.conditions array for the condition where type=="Complete",
+                      # and extracts its .status (typically "True" when finished). 
+                      # 2>/dev/null || true hides noisy errors during the brief moment before the object/condition exists
+                      # and prevents set -e from aborting the loop.
+                      # FAILED=$(kubectl get job kv-secret-seeder -n $TARGET_NS -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || true)
+                      # Does the exact same check for type=="Failed" (which happens immediately on a non-zero exit because backoffLimit: 0).
+                      # if [ "$COMPLETE" = "True" ]; then JOB_STATE="Complete"; break; fi and if [ "$FAILED" = "True" ]; then JOB_STATE="Failed"; break; fi
+                      # As soon as the Job either succeeds (Complete) or fails (Failed), sets JOB_STATE and breaks out of the polling loop without waiting the rest of the 180 seconds.
+
+                      # POD=$(kubectl get pods -n $TARGET_NS -l job-name=kv-secret-seeder -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+                      # Finds the pod name created by the kv-secret-seeder Job using the job-name=kv-secret-seeder label.
+                      # if [ "$JOB_STATE" = "Complete" ]; then kubectl logs -n $TARGET_NS --selector=job-name=kv-secret-seeder || true && exit 0; fi
+                      # If the Job succeeded, prints the pod logs ([CREATE] / [SKIP]) and exits 0 (success).
+                      # echo "=== JOB STATE: ${JOB_STATE:-Timeout} ===" and kubectl get job ... -o yaml
+                      # If the Job did not complete cleanly, prints whether it hit Failed or Timeout (using ${JOB_STATE:-Timeout} as a fallback when JOB_STATE is empty), followed by the Job's YAML status/conditions.
+
+                      # kubectl get pods -n $TARGET_NS -l job-name=kv-secret-seeder -o wide
+                      # Prints pod phase, restarts, age, IP, and node placement (aks-default-...).
+                      # if [ -n "$POD" ]; then ... kubectl describe pod "$POD" ... && kubectl logs "$POD" ...; fi
+                      # If a pod name was found (-n "$POD" is non-empty), dumps kubectl describe pod (showing scheduling, image pull, and container events) and kubectl logs (showing script stdout/stderr) before cleanup.
+
+                      # && exit 1
+                      # Exits with status code 1 so the failure is reported back in az aks command invoke's .exitCode and fails the Azure DevOps step.
+                      # don't exit immediately on error so we can capture the remote exit code and pod logs for diagnostics
+          set +e
+          RESPONSE=$(az aks command invoke \
+            --resource-group "$AKS_RESOURCE_GROUP_NAME" \
+            --name "$AKS_CLUSTER_NAME" \
+            --file "$WORKSPACE_DIR/kv-seeder-manifest.yaml" \
+            --command "kubectl delete job kv-secret-seeder -n $TARGET_NS --ignore-not-found && kubectl apply -f kv-seeder-manifest.yaml && DEADLINE=\$((SECONDS + 180)) && JOB_STATE=\"\" && while [ \"\$SECONDS\" -lt \"\$DEADLINE\" ]; do COMPLETE=\$(kubectl get job kv-secret-seeder -n $TARGET_NS -o jsonpath='{.status.conditions[?(@.type==\"Complete\")].status}' 2>/dev/null || true) && FAILED=\$(kubectl get job kv-secret-seeder -n $TARGET_NS -o jsonpath='{.status.conditions[?(@.type==\"Failed\")].status}' 2>/dev/null || true) && if [ \"\$COMPLETE\" = \"True\" ]; then JOB_STATE=\"Complete\"; break; fi && if [ \"\$FAILED\" = \"True\" ]; then JOB_STATE=\"Failed\"; break; fi && sleep 3; done && POD=\$(kubectl get pods -n $TARGET_NS -l job-name=kv-secret-seeder -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true) && if [ \"\$JOB_STATE\" = \"Complete\" ]; then kubectl logs -n $TARGET_NS --selector=job-name=kv-secret-seeder || true && exit 0; fi && echo \"=== JOB STATE: \${JOB_STATE:-Timeout} ===\" && kubectl get job kv-secret-seeder -n $TARGET_NS -o yaml 2>/dev/null || true && echo \"=== PODS ===\" && kubectl get pods -n $TARGET_NS -l job-name=kv-secret-seeder -o wide 2>/dev/null || true && if [ -n \"\$POD\" ]; then echo \"=== DESCRIBE POD ===\" && kubectl describe pod \"\$POD\" -n $TARGET_NS 2>/dev/null || true && echo \"=== POD LOGS ===\" && kubectl logs \"\$POD\" -n $TARGET_NS 2>/dev/null || true; fi && exit 1" \
+            --output json \
+            --debug 2>az_debug.log)
+          # Immediately saves the exit status of az aks command invoke into CMD_STATUS before any later command overwrites $?
+          CMD_STATUS=$?
+          # tells the shell to exit immediately if any command returns a non-zero exit status
+          set -e
+
+          if [ "$CMD_STATUS" -ne 0 ]; then
+            echo "=== AZ DEBUG (last 80 lines) ==="
+            tail -n 80 az_debug.log
+            echo "=== RESPONSE ==="
+            echo "$RESPONSE"
+            exit "$CMD_STATUS"
+          fi
+
+          echo "$RESPONSE" | jq -r '.logs // empty'
+          EXIT_CODE=$(echo "$RESPONSE" | jq -r '.exitCode // 0')
+
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "##vso[task.logissue type=error]AKS job kv-secret-seeder failed with exit code $EXIT_CODE"
+            exit "$EXIT_CODE"
+          fi
+
+
+
+    - task: AzureCLI@2
+      displayName: 'Install Argo CD and Register Repo via Command Invoke'
+      env:
+        PAT_TOKEN: $(AZURE_PAT)
+      inputs:
+        azureSubscription: '$(azureServiceConnectionName)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        workingDirectory: '$(System.DefaultWorkingDirectory)/bootstrap'
+        # Storing readerClientId in retail-store-workload-identity inside the target namespace makes the 
+        # value available inside the cluster for configuring reader ServiceAccount (azure.workload.identity/client-id)
+        # and External Secrets Operator (ESO) SecretStore / ExternalSecret setup without hardcoding environment-specific GUIDs
+        
+        # SecretStore/vault-secret-store is scoped to prod-retail-store, so an ExternalSecret in the
+        # cert-manager namespace cannot reference it.
+        # ClusterSecretStore is cluster-wide, and serviceAccountRef.namespace: $(TARGET_NS) lets ESO
+        # in cert-manager reuse existing Workload Identity ServiceAccount in prod-retail-store—no extra Federated Identity Credential needed in
+        # Terraform.
+        
+        inlineScript: |
+          set -e
+          TENANT_ID=$(az account show --query tenantId -o tsv)
+          cat <<EOF > eso-workload-identity.yaml
+          
+          apiVersion: external-secrets.io/v1
+          kind: SecretStore
+          metadata:
+            name: vault-secret-store
+            namespace: $(TARGET_NS)
+          spec:
+            provider:
+              azurekv:
+                authType: WorkloadIdentity
+                tenantId: "${TENANT_ID}"
+                vaultUrl: "$(VAULT_URI)"
+                serviceAccountRef:
+                  name: $(K8S_SA_NAME_READER)
+          ---
+          apiVersion: external-secrets.io/v1
+          kind: ClusterSecretStore
+          metadata:
+            name: vault-cluster-secret-store
+          spec:
+            provider:
+              azurekv:
+                authType: WorkloadIdentity
+                tenantId: "${TENANT_ID}"
+                vaultUrl: "$(VAULT_URI)"
+                serviceAccountRef:
+                  name: $(K8S_SA_NAME_READER)
+                  namespace: $(TARGET_NS)
+          
+          EOF
+                set +e
+                RESPONSE=$(az aks command invoke \
+                  --resource-group "$(AKS_RESOURCE_GROUP_NAME)" \
+                  --name "$(AKS_CLUSTER_NAME)" \
+                  --file argocd-values.yaml \
+                  --file root-app.yaml \
+                  --file eso-workload-identity.yaml \
+                  --command '
+                    set -euo pipefail
+                    helm repo add argo https://argoproj.github.io/argo-helm
+                    helm repo update
+                    helm upgrade --install argocd argo/argo-cd \
+                      --namespace argocd \
+                      --create-namespace \
+                      -f argocd-values.yaml \
+                      --wait
+
+                    kubectl create secret generic retail-gitops-repo \
+                      --namespace argocd \
+                      --from-literal=type=git \
+                      --from-literal=url='"$(gitOpsRepoUrl)"' \
+                      --from-literal=username=git \
+                      --from-literal=password="'"$PAT_TOKEN"'" \
+                      --dry-run=client -o yaml | \
+                      kubectl label --local -f - argocd.argoproj.io/secret-type=repository -o yaml | \
+                      kubectl apply -f -
+
+                    kubectl apply -f root-app.yaml
+                  ' \
+                  --output json \
+                  --debug 2>az_debug.log)
+
+                  CMD_STATUS=$?
+                  set -e
+                  if [ "$CMD_STATUS" -ne 0 ]; then
+                    echo "=== AZ DEBUG (last 80 lines) ==="
+                    tail -n 80 az_debug.log
+                    echo "=== RESPONSE ==="
+                    echo "$RESPONSE"
+                    exit "$CMD_STATUS"
+                  fi  
+
+                  echo "$RESPONSE" | jq -r '.logs // empty'
+                  EXIT_CODE=$(echo "$RESPONSE" | jq -r '.exitCode // 0')
+
+                  if [ "$EXIT_CODE" -ne 0 ]; then
+                    echo "##vso[task.logissue type=error]Argo CD bootstrap command failed with exit code $EXIT_CODE"
+                    exit "$EXIT_CODE"
+                  fi
+                  
+                az aks command invoke \
+                  --resource-group "$(AKS_RESOURCE_GROUP_NAME)" \
+                  --name "$(AKS_CLUSTER_NAME)" \
+                  --file eso-workload-identity.yaml \
+                  --command '
+                    set -euo pipefail
+                    for i in $(seq 1 48); do
+                      if kubectl get deployment external-secrets-webhook -n external-secrets >/dev/null 2>&1; then
+                        break
+                      fi
+                      sleep 10
+                    done
+                    kubectl wait --for=condition=Available deployment/external-secrets-webhook \
+                      -n external-secrets --timeout=180s
+                    kubectl apply -f eso-workload-identity.yaml
+                   '  
+    - task: AzureCLI@2
+      displayName: 'Delete Temporary Untainted Bootstrap Node Pool'
+      condition: always()
+      inputs:
+        azureSubscription: '$(azureServiceConnectionName)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          set -euo pipefail
+          SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+          POOL_URI="https://management.azure.com/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${AKS_RESOURCE_GROUP_NAME}/providers/Microsoft.ContainerService/managedClusters/${AKS_CLUSTER_NAME}/agentPools/tmpboot?api-version=2026-06-01"
+
+          echo "Deleting tmpboot nodepool from RG: '${AKS_RESOURCE_GROUP_NAME}', Cluster: '${AKS_CLUSTER_NAME}'"
+
+          if az rest --method get --uri "${POOL_URI}" >/dev/null 2>&1; then
+            az rest --method delete --uri "${POOL_URI}"
+
+            while az rest --method get --uri "${POOL_URI}" >/dev/null 2>&1; do
+              echo "Waiting for tmpboot nodepool to finish deleting..."
+              sleep 15
+            done
+            echo "tmpboot nodepool deleted."
+          else
+            echo "tmpboot nodepool does not exist, skipping deletion."
+          fi

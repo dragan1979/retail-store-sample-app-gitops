@@ -1,0 +1,18 @@
+# Repo Scan (git File Generator):
+# When you place an ApplicationSet in argocd-apps/ with files: [{ path: "environments/*/config.yaml" }],
+# Argo CD scans retail-gitops and finds two files: environments/dev/config.yaml and environments/prod/config.yaml.
+# Argo CD reads the keys from each file into template parameters:From environments/dev/config.config: env="dev",
+# namespace="dev-retail-store", domain="dev.retail.example.com".From environments/prod/config.yaml: env="prod",
+# namespace="prod-retail-store", domain="retail.example.com"   Dynamic Application Generation:Using those
+# variables, the ApplicationSet stamps out two child Application resources inside the argocd namespace:
+# dev-retail-store → deploys into namespace dev-retail-store on https://kubernetes.default.svc 
+# prod-retail-store → deploys into namespace prod-retail-store on https://kubernetes.default.svc
+# (And for Wave 1's Gateway ApplicationSet, it stamps out dev-gateway and prod-gateway.)
+# Inside the ApplicationSet's Helm source, valueFiles loads $values/platform/*/values.yaml first,
+# then layers /environments/{{env}}/config.yaml on top—so dev and prod automatically get
+# their own replica counts, PVC sizes, and hostnames.  
+
+env: prod
+clusterServer: https://kubernetes.default.svc
+namespace: prod-retail-store
+domain: palacazemun.top

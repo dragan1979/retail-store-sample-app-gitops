@@ -1,0 +1,83 @@
+{{- /*
+This file acts as the bridge between microservices and the Prometheus Operator. Even though 5 apps expose
+metrics on /metrics and /actuator/prometheus, Prometheus does not scan random ports across the cluster on its
+own. A ServiceMonitor tells the Prometheus Operator: "Find every Kubernetes Service matching these labels,
+scrape its http port at this URL path every 15 seconds, and add it to Prometheus's scrape config automatically."
+
+In Go/Helm templates:
+Outside the range loop: . points to the top-level root object (so .Release.Namespace, .Release.Name, and
+.Values all work).
+Inside {{- range $name, $service := .Values.services }}: . is rebound to the current $service map
+(e.g., { port: 8080, metrics: { ... } }). If you wrote .Release.Namespace or passed . into include
+"retail-store.labels" ., Helm would look for .Release or .Chart inside the $service block and fail 
+with nil pointer evaluating interface {}.Namespace.
+Using $ ($.Release.Namespace, $.Release.Name, include "retail-store.labels" $) bypasses the loop's inner
+scope and reaches directly back up to the root object.
+(Note: with blocks also rebind . in the exact same way—so anytime you enter either range or with,
+use $ whenever you need .Release, .Values, or .Chart.)
+*/}}
+
+{{- if .Values.global.monitoring.enabled }}
+{{- /*
+Loops through every entry under services: in values.yaml, assigning the key
+(ui, catalog, cart, checkout, orders) to $name and its nested configuration block to $service
+*/}}
+{{- range $name, $service := .Values.services }}
+{{- /*
+Why default dict is required: If a service in values.yaml has no metrics: block defined at all, 
+$service.metrics evaluates to nil. In Helm/Go templates, calling hasKey on nil crashes template rendering
+(wrong type for value; expected map[string]interface {}; got interface {}). 
+Piping through default dict guarantees $metrics is always at least an empty map ({}), 
+making subsequent lookups safe.
+*/}}
+{{- $metrics := $service.metrics | default dict }}
+{{- /*
+Sets the opt-out default—every service will get a ServiceMonitor unless explicitly turned off.
+*/}}
+{{- $enabled := true }}
+{{- /*
+Why hasKey is used instead of default true: In Helm's Sprig library, default treats boolean false as "empty".
+If you wrote $enabled := $metrics.enabled | default true, setting enabled: false in values.yaml would be treated
+as empty and silently flipped back to true. 
+hasKey checks whether the "enabled" key exists in the map regardless of its value, and only then assigns 
+$metrics.enabled (preserving false).
+*/}}
+{{- if hasKey $metrics "enabled" }}
+  {{- $enabled = $metrics.enabled }}
+{{- end }}
+{{- /*
+if $enabled is false, Helm skips this service and moves to the next iteration of range
+*/}}
+{{- if $enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  {{- /*
+    ServiceMonitor's selector.matchLabels must match the labels on the Kubernetes Service for this microservice.
+    Once it finds svc/$name, Prometheus reads that Service's Endpoints / EndpointSlice (which svc/$name built using 
+    its own spec.selector: app: $name), grabs every backing Pod IP (10.42.0.76), looks up the port named http (8080), and scrapes http://10.42.0.76:8080/actuator/prometheus
+  */}}
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: {{ $name }}
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+  {{- /*
+  Endpoints tells Prometheus which port on the Kubernetes Service to send HTTP GET scrape requests to.
+  Because a single Kubernetes Service can expose multiple ports (for example, http on 8080, grpc on 9090, or metrics on 9104), 
+  ServiceMonitor cannot guess which port serves Prometheus metrics. Writing - port: http instructs Prometheus Operator: "Find the port named http in the matching Service manifest, look up its targetPort, 
+  and scrape /actuator/prometheus on every Pod IP behind that Service."
+  */}}
+  endpoints:
+    - port: http
+      path: {{ $metrics.path | default "/metrics" }}
+      interval: {{ $metrics.interval | default "15s" }}
+---
+{{- end }}
+{{- end }}
+{{- end }}

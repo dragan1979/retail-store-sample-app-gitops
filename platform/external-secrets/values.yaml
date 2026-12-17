@@ -1,0 +1,26 @@
+# Cluster-wide External Secrets Operator (ESO) configuration
+installCRDs: true
+
+# Keep resource requests modest so local cluster & 2-vCPU AKS nodes bin-pack cleanly
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+webhook:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+certController:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi

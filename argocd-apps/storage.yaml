@@ -1,0 +1,24 @@
+# Create storage classes in the cluster before any other apps are deployed, so that apps can use them
+# for persistent volumes. The sync-wave annotation ensures that this ArgoCD Application is deployed
+# before any other ArgoCD Applications (which have a default sync-wave of 0). 
+# The negative sync-wave value (-3) ensures that this Application is deployed before any other ArgoCD
+# Applications (which have a default sync-wave of 0).  
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: storage-classes
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-3"
+spec:
+  project: default
+  source:
+    repoURL: https://dev.azure.com/my-learning2026/DevOpsLearning/_git/retail-gitops
+    targetRevision: main
+    path: infrastructure/storage
+  destination:
+    server: https://kubernetes.default.svc
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true

@@ -1,0 +1,266 @@
+{{- /*
+
+A PodDisruptionBudget (PDB) protects your services from downtime during voluntary disruptions—specifically
+when Karpenter consolidates/replaces nodes or AKS drains nodes during Kubernetes upgrades.
+Without a PDB: If both replicas of ui (or multiple replicas of orders-db / catalog-db) happen to be on
+nodes being drained at the same time, Kubernetes can evict all of them simultaneously—taking the service
+down even though you configured multiple replicas.
+With a PDB (e.g. minAvailable: 1 or maxUnavailable: 1 on 2+ replicas): Kubernetes forces Karpenter and
+kubectl drain to evict one pod at a time and wait until the replacement is Ready before draining the
+next one.
+(One rule of thumb: never put minAvailable: 1 on a 1-replica workload like cart—that sets
+ALLOWED DISRUPTIONS: 0 permanently and blocks Karpenter from ever consolidating that node.)
+
+
+Creates a new template variable named $globalPdb and sets its initial default value to true.
+The := operator declares and initializes a variable for the first time in Go templates.
+The - inside {{- and -}} trims surrounding whitespace and blank lines so the rendered YAML stays clean.
+*/}}
+{{- $globalPdb := true -}}
+{{- /*
+Checks three nested dictionary keys in strict left-to-right order before touching .Values.global.pdb.enabled:
+Does .Values contain "global"?
+Does .Values.global contain "pdb"?
+Does .Values.global.pdb contain "enabled"?
+Why all three hasKey checks are needed: If we wrote {{- if .Values.global.pdb.enabled }}
+directly and someone deleted the global: section from values.yaml, Helm would throw a nil-pointer
+evaluation error (can't evaluate field pdb in type interface {}). Checking each level prevents that crash.
+*/}}
+{{- if and (hasKey .Values "global") (hasKey .Values.global "pdb") (hasKey .Values.global.pdb "enabled") -}}
+{{- /*
+If all three keys exist, overwrites $globalPdb with the exact value from values.yaml—whether that value is true or false.
+Notice it uses = (reassignment) instead of := (new declaration).
+*/}}
+  {{- $globalPdb = .Values.global.pdb.enabled -}}
+{{- end -}}
+
+{{- /*
+Declares a new variable $globalReplicas (:=) and initializes it to the integer 1 as a safe fallback.
+Because this runs at the top of the file (outside any range loop), . points directly to the root chart context.
+*/}}
+{{- $globalReplicas := 1 -}}
+{{- /*
+Checks two levels in strict left-to-right order before attempting to read .Values.global.replicas:
+Does .Values contain the key "global"?
+Does .Values.global contain the key "replicas"?
+Checking "global" first prevents a Helm nil-pointer crash if the entire global: block is ever removed from values.yaml.
+*/}}
+{{- if and (hasKey .Values "global") (hasKey .Values.global "replicas") -}}
+{{- /*
+Overwrites $globalReplicas (=) with the value from .Values.global.replicas.
+int conversion: YAML parsers and --set CLI flags sometimes pass numbers as float64 or string
+(for example, --set global.replicas=2). Wrapping it in int guarantees $globalReplicas is an exact integer so (gt $replicas 1) later in the template never fails with a type-mismatch error.
+*/}}
+  {{- $globalReplicas = int .Values.global.replicas -}}
+{{- end -}}
+
+{{- /*
+Iterates over every key-value pair inside the services: dictionary in your values.yaml (such as ui, catalog, cart, orders, checkout).
+On each loop iteration:
+$name holds the service name key as a string (e.g., "ui").
+$svc holds that service's entire configuration block (its replicas, image, pdb, etc.).
+*/}}
+
+{{- range $name, $svc := .Values.services }}
+{{- /*
+Declares a loop-scoped variable $svcEnabled and initializes it to true.
+This ensures that any service that omits an enabled: field in values.yaml is treated as enabled by default.
+*/}}
+  {{- $svcEnabled := true -}}
+{{- /*
+Checks whether the current service's map ($svc) explicitly defines an enabled key.
+Just like with $globalPdb, checking hasKey first avoids using Helm's default filter, 
+which would mistakenly turn enabled: false into true
+*/}}
+  {{- if hasKey $svc "enabled" -}}
+{{- /*
+If enabled exists on that service, overwrites $svcEnabled with its exact boolean value (true or false).
+*/}}
+    {{- $svcEnabled = $svc.enabled -}}
+  {{- end -}}
+
+{{- /*
+Creates a loop-scoped variable $pdbEnabled (:=) and initializes it to $globalPdb
+(the value resolved earlier from .Values.global.pdb.enabled).
+If the service has no pdb configuration of its own, $pdbEnabled simply keeps this global setting.
+*/}}
+
+  {{- $pdbEnabled := $globalPdb -}}
+{{- /*
+Evaluates three safety checks from left to right before reading $svc.pdb.enabled:
+hasKey $svc "pdb": Verifies that the service block actually contains a pdb key (so services that omit pdb: completely skip this block cleanly).
+kindIs "map" $svc.pdb: Verifies that pdb is a YAML dictionary/object rather than null or empty (for example, if someone wrote pdb: with nothing indented under it in an override file, 
+$svc.pdb would be nil, and calling hasKey on nil would crash Helm).
+hasKey $svc.pdb "enabled": Verifies that the enabled key exists inside $svc.pdb—allowing both true and false to pass th
+rough without false being treated as "empty."
+*/}}
+  {{- if and (hasKey $svc "pdb") (kindIs "map" $svc.pdb) (hasKey $svc.pdb "enabled") -}}
+{{- /*
+Overwrites $pdbEnabled (=) with the service's explicit boolean value (true or false), overriding $globalPdb for just this service.
+*/}}
+    {{- $pdbEnabled = $svc.pdb.enabled -}}
+  {{- end -}}
+
+{{- /*
+Creates a loop-scoped variable $replicas (:=) and initializes it to $globalReplicas (the baseline integer read earlier from .Values.global.replicas).
+Any service that omits its own replicas: setting automatically inherits this global value.
+*/}}
+  {{- $replicas := $globalReplicas -}}
+  {{- /*
+Checks whether the current service dictionary ($svc) explicitly defines a replicas key.
+Checking hasKey ensures an explicit replicas: 0 isn't treated as empty and overwritten by $globalReplicas
+*/}}
+  {{- if hasKey $svc "replicas" -}}
+{{- /*
+Overwrites $replicas (=) with the service's own replica count, converted to an exact integer (int) so numeric comparison in the next line never fails if
+a value was passed as a float or string via --set.
+*/}}
+    {{- $replicas = int $svc.replicas -}}
+  {{- end -}}
+
+{{- /*
+Evaluates three conditions simultaneously (and requires all three to be true) before rendering the PodDisruptionBudget YAML below it:
+$svcEnabled: The microservice itself is enabled (true).
+$pdbEnabled: PDBs are enabled for this service (either via services.<name>.pdb.enabled or inherited from global.pdb.enabled).
+(gt $replicas 1): "Greater than 1" ($replicas > 1).
+If a service runs 0 or 1 pod (like cart with replicas: 1), gt returns false and skips the PDB so Karpenter or AKS node drains are never deadlocked by a single-replica pod.
+*/}}
+{{- if and $svcEnabled $pdbEnabled (gt $replicas 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: {{ $name }}
+  {{- end }}
+{{- end }}
+
+{{- /* =========================================================
+     Stateful Workloads Without Operator-Managed PDBs
+     (catalog-db and orders-db are excluded because MariaDB
+     Operator and CloudNativePG manage their own PDBs)
+     This block safely retrieves the orders service configuration outside the earlier range loop and 
+     checks two conditions before rendering the orders-rabbitmq PodDisruptionBudget: 
+     whether the orders microservice is enabled, and whether PDBs are enabled for orders
+    (either explicitly or inherited from global.pdb.enabled).   
+     ========================================================= */ -}}
+
+{{- /* Orders RabbitMQ (3-node quorum cluster -> minAvailable: 2) 
+    Initializes $ordersSvc as an empty dictionary ({}) so calling hasKey $ordersSvc ... on later lines will 
+    never crash with a nil-pointer error even if services.orders is deleted or empty in values.yaml.
+    $ordersSvc and $checkoutSvc store an entire YAML dictionary/object (services.orders or services.checkout
+    Outside the range loop, we needed a variable to hold a service's configuration map (so we could call hasKey
+    $checkoutSvc "enabled" on it). Initializing with dict guarantees an empty non-nil map when
+    services.checkout is missing.
+ */}}
+{{- $ordersSvc := dict -}}
+{{- /*
+hasKey .Values "services" confirms services: exists.
+hasKey .Values.services "orders" confirms orders: exists inside services:.
+kindIs "map" .Values.services.orders confirms orders: actually contains indented child keys
+(replicas, pdb, enabled) and is not null, a string, or a boolean—preventing hasKey 
+$ordersSvc "enabled" on the next line from throwing a type error.
+*/}}
+{{- if and (hasKey .Values "services") (hasKey .Values.services "orders") (kindIs "map" .Values.services.orders) -}}
+  {{- $ordersSvc = .Values.services.orders -}}
+{{- end -}}
+{{- /*
+Defaults $ordersEnabled to true (matching the stateless microservice behavior when enabled: is omitted).
+If services.orders.enabled is explicitly set (for example, enabled: false when deploying only a subset of
+services), overwrites $ordersEnabled with that exact boolean so RabbitMQ doesn't get an orphaned PDB.
+*/}}
+{{- $ordersEnabled := true -}}
+{{- if hasKey $ordersSvc "enabled" -}}
+  {{- $ordersEnabled = $ordersSvc.enabled -}}
+{{- end -}}{{- /*
+Starts with $globalPdb (resolved at the top of templates/pdb.yaml from global.pdb.enabled).
+Overrides it only if services.orders.pdb.enabled is explicitly defined—allowing you to disable PDBs
+for orders and orders-rabbitmq (services.orders.pdb.enabled: false) while
+keeping global.pdb.enabled: true for the rest of the chart.
+Final Gatekeeper ({{- if and $ordersEnabled $rabbitmqPdbEnabled }})
+Renders the orders-rabbitmq PodDisruptionBudget below it only if both $ordersEnabled and
+$rabbitmqPdbEnabled are true.
+Unlike the stateless microservices, this block omits (gt $replicas 1) because orders-rabbitmq is
+hardcoded to replicas: 3 in orders-rabbitmq.yaml and always needs minAvailable: 2 to protect RabbitMQ quorum.
+*/}}
+
+{{- $rabbitmqPdbEnabled := $globalPdb -}}
+{{- if and (hasKey $ordersSvc "pdb") (kindIs "map" $ordersSvc.pdb) (hasKey $ordersSvc.pdb "enabled") -}}
+  {{- $rabbitmqPdbEnabled = $ordersSvc.pdb.enabled -}}
+{{- end -}}
+{{- if and $ordersEnabled $rabbitmqPdbEnabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: orders-rabbitmq
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: orders-rabbitmq
+    app.kubernetes.io/part-of: orders
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: orders-rabbitmq
+      app.kubernetes.io/component: rabbitmq
+{{- end }}
+
+{{- /* Checkout Redis Replication & Sentinel (3-node clusters -> minAvailable: 2)
+
+
+
+ */}}
+{{- $checkoutSvc := dict -}}
+{{- if and (hasKey .Values "services") (hasKey .Values.services "checkout") (kindIs "map" .Values.services.checkout) -}}
+  {{- $checkoutSvc = .Values.services.checkout -}}
+{{- end -}}
+{{- $checkoutEnabled := true -}}
+{{- if hasKey $checkoutSvc "enabled" -}}
+  {{- $checkoutEnabled = $checkoutSvc.enabled -}}
+{{- end -}}
+{{- $redisPdbEnabled := $globalPdb -}}
+{{- if and (hasKey $checkoutSvc "pdb") (kindIs "map" $checkoutSvc.pdb) (hasKey $checkoutSvc.pdb "enabled") -}}
+  {{- $redisPdbEnabled = $checkoutSvc.pdb.enabled -}}
+{{- end -}}
+{{- if and $checkoutEnabled $redisPdbEnabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: checkout-redis
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: checkout-redis
+    app.kubernetes.io/part-of: checkout
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: checkout-redis
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: checkout-redis-sentinel
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: checkout-redis
+    app.kubernetes.io/part-of: checkout
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: checkout-redis-sentinel
+{{- end }}

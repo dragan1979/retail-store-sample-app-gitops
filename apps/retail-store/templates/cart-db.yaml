@@ -1,0 +1,93 @@
+{{- /*
+
+Why we Should Not Add a ServiceMonitor for cart-db (dynamodb-local):
+No native Prometheus endpoint: amazon/dynamodb-local:2.5.2 is a lightweight Java emulator of the AWS DynamoDB API (backed by SQLite). 
+It only exposes the DynamoDB HTTP API on port 8000 and has no /metrics endpoint.
+Zero database-level metrics even with JMX: Even if you attach a Prometheus JMX Java agent (jmx_prometheus_javaagent.jar) to DynamoDBLocal.jar, 
+it only exposes generic JVM garbage collection and heap memory stats—not DynamoDB table throughput, read/write latency, or item counts.
+Not used in production: In real cloud deployments (AWS or AKS with managed storage), dynamodb-local is replaced by a managed service (or Redis/Cosmos DB), so custom JMX agent work on dynamodb-local is throwaway effort that also adds RAM overhead.
+
+*/}}
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: cart-db
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: cart-db
+    app.kubernetes.io/part-of: cart
+    app: cart-db
+spec:
+  type: ClusterIP
+  selector:
+    app: cart-db
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cart-db
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retail-store.labels" $ | nindent 4 }}
+    app.kubernetes.io/part-of: cart
+    app.kubernetes.io/component: cart-db
+spec:
+  serviceName: cart-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cart-db
+  template:
+    metadata:
+      labels:
+        app: cart-db
+    spec:
+      {{/*
+  These nodeSelectors and tolerations are only needed for Karpenter-managed clusters with two node pools: stateful-pool and stateless-pool.
+  And only for StatefulSets that need to be pinned to stateful-pool (like catalog-db) while stateless microservices (like catalog) can land on stateless-pool.
+  A toleration (workload=stateful:NoSchedule) only allows the pod onto stateful-pool; 
+  because stateless-pool has no taint, Karpenter could still schedule the DB pod onto stateless-pool.
+  nodeSelector forces the choice: Matching nodeSelector + tolerations guarantees DB pods only land on
+  stateful-pool (WhenEmpty), while stateless microservices (without the toleration) only land on stateless-pool (WhenEmptyOrUnderutilized).
+  */}}
+      nodeSelector:
+        karpenter.sh/nodepool: stateful-pool
+      tolerations:
+        - key: workload
+          operator: Equal
+          value: stateful
+          effect: NoSchedule
+      containers:
+        - name: dynamodb-local
+          image: amazon/dynamodb-local:2.5.2
+          {{- with $.Values.cartdb.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-dbPath", "/data"]
+          ports:
+            - containerPort: 8000
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      securityContext:
+        runAsUser: 1000
+        fsGroup: 1000  
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{/* Must match clustername deined in gitops infrastructure/storage folder. */}}
+        {{- with $.Values.global.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $.Values.cartdb.cart_db_size | default "1Gi" }}

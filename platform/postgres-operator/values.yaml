@@ -1,0 +1,12 @@
+crds:
+  create: true
+
+config:
+  clusterWide: true
+  maxConcurrentReconciles: 10
+
+# safe defaults if Prometheus operator is not yet installed
+monitoring:
+  podMonitorEnabled: false
+  grafanaDashboard:
+    create: false

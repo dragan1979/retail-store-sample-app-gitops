@@ -1,0 +1,76 @@
+# This ArgoCD Application deploys Envoy Gateway using the Helm chart from the official Envoy Proxy repository.
+# gateway-api-crds (installed by gateway-api.yaml), only added the empty rulebook (Kubernetes API definitions
+# like Gateway and HTTPRoute)—nothing in cluster is actually reading those rules or accepting external
+# traffic yet. Envoy Gateway is the engine that watches Gateway and HTTPRoute rules, spins up an 
+# Envoy proxy pod, and requests an Azure Load Balancer IP so users outside the cluster can reach retail-store web UI/API over HTTP/HTTPS.
+# Envoy Gateway uses two sets of CRDs:
+# Standard Kubernetes Gateway API CRDs (gateway.networking.k8s.io) — already have these via gateway-api-crds.
+# Envoy Gateway's own extra CRDs (gateway.envoyproxy.io, like EnvoyProxy and BackendTrafficPolicy).
+# Why Envoy Gateway instead of classic NGINX Ingress: We already installed gateway-api-crds (gateway.networking.k8s.io),
+# which is the modern replacement for Kubernetes Ingress. Envoy Gateway is the controller that implements those Gateway API resources.
+
+
+# ServerSideApply=true is an Argo CD sync option (spec.syncPolicy.syncOptions) that tells Argo CD to
+# apply Kubernetes manifests using the Kubernetes API server's Server-Side Apply (SSA) mechanism
+# (kubectl apply --server-side) instead of traditional client-side kubectl apply.
+# No last-applied-configuration annotation (avoids the 262 KB limit): Traditional client-side kubectl
+# apply stores a full copy of the manifest inside the kubectl.kubernetes.io/last-applied-configuration
+# annotation on every resource. Large CustomResourceDefinitions (CRDs)—such as Prometheus Operator,
+# Gateway API, and Envoy Gateway CRDs—routinely exceed Kubernetes' 262,144-byte (256 KB) metadata annotation limit and fail with metadata.annotations: Too long unless ServerSideApply=true is set.
+# Instead of one giant annotation, the Kubernetes API server tracks which controller or field manager owns each individual field inside .metadata.managedFields. Multiple actors (such as Argo CD and an in-cluster operator or webhook) can safely manage different fields on the same resource without overwriting each other.
+# Because the API server computes the merge directly against the resource's OpenAPI schema, invalid or 
+# undeclared fields are caught immediately on the server—which is also why .spec.serviceMonitorNamespaceSelector.matchNames
+# in Prometheus resource was rejected earlier instead of silently ignored.
+# Any Argo CD Application that installs or manages CRDs (gateway-api-crds, envoy-gateway, prometheus-operator, mariadb-operator-crds, cert-manager).
+# Resources where operators or webhooks mutate specific fields (like status/certs/replicas) while Argo CD manages the rest of the spec.
+
+# Envoy Gateway controller (in envoy-gateway-system)
+#    ▲ watches controllerName: gateway.envoyproxy.io/gatewayclass-controller
+#    │
+# GatewayClass "eg"
+#    ▲ referenced by gatewayClassName: eg
+#    │
+# Gateway "retail-gateway"  ──► Envoy Gateway creates Envoy pod + Azure LoadBalancer (port 80)
+#    ▲ referenced by parentRefs
+#    │
+# HTTPRoute "ui-route" (in prod-retail-store) ──► routes retail.example.com/ → ui:8080
+
+
+# Envoy Gateway controller (installed by your Helm chart): 
+# The control plane. It watches GatewayClass, Gateway, and HTTPRoute in Kubernetes, creates the Azure LoadBalancer Service, and pushes routing config. No user traffic flows through it.
+# Envoy Proxy (created automatically by Envoy Gateway when it sees Gateway retail-gateway):
+# The data plane. It receives incoming HTTP traffic from the Azure LoadBalancer on port 80 and 
+#proxies it to ui:8080.
+
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+  name: envoy-gateway
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  sources:
+    - repoURL: docker.io/envoyproxy
+      chart: gateway-helm
+      targetRevision: v1.10.1
+      helm:
+        releaseName: eg
+        valueFiles:
+          - $values/platform/envoy-gateway/values.yaml
+    - repoURL: https://dev.azure.com/my-learning2026/DevOpsLearning/_git/retail-gitops
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: envoy-gateway-system
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
