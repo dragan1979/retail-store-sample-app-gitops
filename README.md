@@ -1,4 +1,4 @@
-# Retail Store GitOps (`retail-gitops`)
+# Retail Store GitOps (`retail-store-sample-app-gitops`)
 
 Argo CD GitOps repository and Azure DevOps bootstrap pipeline for configuring the private AKS cluster provisioned by `retail-store-infra` — including Karpenter node pools, Azure Disk storage classes, Gateway API + Envoy Gateway with Let's Encrypt TLS (Cloudflare DNS-01), database/monitoring operators, `NetworkPolicy` isolation, and External Secrets Operator (ESO) Key Vault synchronization.
 
